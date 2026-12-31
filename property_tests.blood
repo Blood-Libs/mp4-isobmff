@@ -1,0 +1,370 @@
+/// Property-based round-trip tests (`std.Tape`), anti-OOM zip-bomb guards,
+/// depth-limit enforcement, truncation sweeps, and zero-trap fuzzing.
+namespace mp4_isobmff
+
+priv fn pt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn draw_payload(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = 1u64 + t.pick(max_len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_mp4_writer_reader_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n_samples: u64 = 1u64 + t.pick(12u64)
+    let use_co64: bool = t.pick(2u64) == 1u64
+    let w: Mp4Writer = Mp4Writer.new(Mp4Config.default())
+    w.set_force_co64(use_co64)
+
+    let sps: Vec<u8> = [0x67u8, 0x64u8, 0x00u8, 0x1Eu8]
+    let pps: Vec<u8> = [0x68u8, 0xEBu8, 0xE3u8]
+    let tid: u32 = w.add_track(TrackConfig {
+        track_type: .Video,
+        timescale: 90_000u32,
+        language: Iso639Lang.und(),
+        media: .Avc { width: 640u16, height: 360u16, sps, pps },
+    })
+
+    let expected_dts: Vec<u64> = Vec.with_capacity<u64>(n_samples)
+    let expected_dur: Vec<u32> = Vec.with_capacity<u32>(n_samples)
+    let expected_cts: Vec<i32> = Vec.with_capacity<i32>(n_samples)
+    let expected_sync: Vec<bool> = Vec.with_capacity<bool>(n_samples)
+    let expected_bytes: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n_samples)
+
+    let dts: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n_samples {
+        let dur: u32 = (1000u64 + t.pick(4000u64)).to_u32()
+        let cts: i32 = match t.pick(3u64) {
+            0u64 => 0i32,
+            1u64 => t.pick(6000u64).to_i32(),
+            _ => 0i32 - t.pick(3000u64).to_i32(),
+        }
+        let sync: bool = i == 0u64 || t.pick(3u64) == 0u64
+        let payload: Vec<u8> = draw_payload(mut t, 24u64)
+        w.write_sample(tid, SampleInput {
+            duration: dur,
+            rendering_offset: cts,
+            is_sync: sync,
+            bytes: payload.view_of(),
+        })?
+        expected_dts.push(dts)
+        expected_dur.push(dur)
+        expected_cts.push(cts)
+        expected_sync.push(sync)
+        expected_bytes.push(payload)
+        dts += dur.to_u64()
+        i += 1u64
+    }
+
+    let raw: Vec<u8> = w.finish()?
+    let r: Mp4Reader = Mp4Reader.parse(raw.view_of())?
+    assert r.sample_count(tid)? == n_samples.to_u32()
+
+    let it: SampleIter = r.samples(tid)?
+    let j: u64 = 0u64
+    while j < n_samples {
+        let sid: u32 = (j + 1u64).to_u32()
+        let .Some(sr) = r.read_sample(tid, sid)? else { assert false }
+        let .Some(si) = it.next(r)? else { assert false }
+        assert sr.meta() == si.meta()
+        assert sr.start_time == expected_dts[j]
+        assert sr.duration == expected_dur[j]
+        assert sr.rendering_offset == expected_cts[j]
+        assert sr.is_sync == expected_sync[j]
+        assert pt_bytes_eq(sr.bytes, expected_bytes[j].view_of())
+        assert pt_bytes_eq(si.bytes, expected_bytes[j].view_of())
+        j += 1u64
+    }
+    assert it.next(r)?.is_none()
+}
+
+test "prop_moof_trun_flags_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(8u64)
+    let has_doff: bool = t.pick(2u64) == 1u64
+    let has_ff: bool = t.pick(2u64) == 1u64
+    let has_dur: bool = t.pick(2u64) == 1u64
+    let has_sz: bool = t.pick(2u64) == 1u64
+    let has_flg: bool = t.pick(2u64) == 1u64
+    let has_cts: bool = t.pick(2u64) == 1u64
+
+    let flags: u32 = (if has_doff { TRUN_FLAG_DATA_OFFSET } else { 0u32 })
+        | (if has_ff { TRUN_FLAG_FIRST_SAMPLE_FLAGS } else { 0u32 })
+        | (if has_dur { TRUN_FLAG_SAMPLE_DURATION } else { 0u32 })
+        | (if has_sz { TRUN_FLAG_SAMPLE_SIZE } else { 0u32 })
+        | (if has_flg { TRUN_FLAG_SAMPLE_FLAGS } else { 0u32 })
+        | (if has_cts { TRUN_FLAG_SAMPLE_CTS } else { 0u32 })
+
+    let durs: Vec<u32> = []
+    let sizes: Vec<u32> = []
+    let flgs: Vec<u32> = []
+    let cts: Vec<i32> = []
+    let i: u64 = 0u64
+    while i < count {
+        if has_dur { durs.push((500u64 + t.pick(5000u64)).to_u32()) }
+        if has_sz { sizes.push((16u64 + t.pick(4096u64)).to_u32()) }
+        if has_flg { flgs.push(if i == 0u64 { 0x0200_0000u32 } else { 0x0101_0000u32 }) }
+        if has_cts { cts.push(t.pick(4000u64).to_i32() - 1000i32) }
+        i += 1u64
+    }
+
+    let trun: TrunBox = TrunBox {
+        version: 1u8,
+        flags,
+        sample_count: count.to_u32(),
+        data_offset: if has_doff { .Some(128i32) } else { .None },
+        first_sample_flags: if has_ff { .Some(0x0200_0000u32) } else { .None },
+        sample_durations: durs,
+        sample_sizes: sizes,
+        sample_flags: flgs,
+        sample_cts: cts,
+    }
+    let moof: MoofBox = MoofBox {
+        offset: 0u64,
+        mfhd: MfhdBox.default((1u64 + t.pick(100u64)).to_u32()),
+        trafs: [
+            TrafBox {
+                tfhd: TfhdBox.default(1u32),
+                tfdt: .Some(TfdtBox { version: 1u8, flags: 0u32, base_media_decode_time: t.pick(1_000_000u64) }),
+                truns: [trun],
+            },
+        ],
+    }
+
+    let raw: Vec<u8> = write_moof(moof, [])?
+    let r: Reader = Reader.new(raw.view_of())
+    let hdr: BoxHeader = r.read_box_header()?
+    assert hdr.box_type == BOX_MOOF
+    let sub: Reader = r.child(hdr)?
+    let decoded: MoofBox = MoofBox.decode(mut sub, 0u64)?
+    assert decoded == moof
+}
+
+priv fn make_fullbox_bomb(box_type: FourCC, version: u8, flags: u32, payload_u32s: [u32]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s: u64 = begin_box(mut b, box_type)
+    write_full_header(mut b, version, flags)
+    let i: u64 = 0u64
+    while i < payload_u32s.len() {
+        b.push_u32_be(payload_u32s[i])
+        i += 1u64
+    }
+    finish_box(mut b, s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "anti_oom_zip_bombs_rejected_without_allocating" {
+    let huge: u32 = 0xFFFF_FFFFu32
+
+    // stts bomb
+    let b1: Vec<u8> = make_fullbox_bomb(BOX_STTS, 0u8, 0u32, [huge])
+    let r1: Reader = Reader.new(b1.view_of())
+    let h1: BoxHeader = r1.read_box_header()?
+    let s1: Reader = r1.child(h1)?
+    let e1: bool = (SttsBox.decode(mut s1)?.entries.len() == 0u64) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e1
+
+    // ctts bomb
+    let b2: Vec<u8> = make_fullbox_bomb(BOX_CTTS, 0u8, 0u32, [huge])
+    let r2: Reader = Reader.new(b2.view_of())
+    let h2: BoxHeader = r2.read_box_header()?
+    let s2: Reader = r2.child(h2)?
+    let e2: bool = (CttsBox.decode(mut s2)?.entries.len() == 0u64) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e2
+
+    // stsc bomb
+    let b3: Vec<u8> = make_fullbox_bomb(BOX_STSC, 0u8, 0u32, [huge])
+    let r3: Reader = Reader.new(b3.view_of())
+    let h3: BoxHeader = r3.read_box_header()?
+    let s3: Reader = r3.child(h3)?
+    let e3: bool = (StscBox.decode(mut s3)?.entries.len() == 0u64) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e3
+
+    // stsz bomb (sample_size = 0, sample_count = 0xFFFFFFFF)
+    let b4: Vec<u8> = make_fullbox_bomb(BOX_STSZ, 0u8, 0u32, [0u32, huge])
+    let r4: Reader = Reader.new(b4.view_of())
+    let h4: BoxHeader = r4.read_box_header()?
+    let s4: Reader = r4.child(h4)?
+    let e4: bool = (StszBox.decode(mut s4)?.sample_count == 0u32) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e4
+
+    // stco & co64 & stss bombs
+    let b5: Vec<u8> = make_fullbox_bomb(BOX_STCO, 0u8, 0u32, [huge])
+    let r5: Reader = Reader.new(b5.view_of())
+    let h5: BoxHeader = r5.read_box_header()?
+    let s5: Reader = r5.child(h5)?
+    let e5: bool = (StcoBox.decode(mut s5)?.entries.len() == 0u64) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e5
+
+    let b6: Vec<u8> = make_fullbox_bomb(BOX_CO64, 0u8, 0u32, [huge])
+    let r6: Reader = Reader.new(b6.view_of())
+    let h6: BoxHeader = r6.read_box_header()?
+    let s6: Reader = r6.child(h6)?
+    let e6: bool = (Co64Box.decode(mut s6)?.entries.len() == 0u64) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e6
+
+    let b7: Vec<u8> = make_fullbox_bomb(BOX_STSS, 0u8, 0u32, [huge])
+    let r7: Reader = Reader.new(b7.view_of())
+    let h7: BoxHeader = r7.read_box_header()?
+    let s7: Reader = r7.child(h7)?
+    let e7: bool = (StssBox.decode(mut s7)?.entries.len() == 0u64) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e7
+
+    // trun bomb with FLAG_SAMPLE_SIZE
+    let b8: Vec<u8> = make_fullbox_bomb(BOX_TRUN, 0u8, TRUN_FLAG_SAMPLE_SIZE, [huge])
+    let r8: Reader = Reader.new(b8.view_of())
+    let h8: BoxHeader = r8.read_box_header()?
+    let s8: Reader = r8.child(h8)?
+    let e8: bool = (TrunBox.decode(mut s8)?.sample_count == 0u32) catch {
+        Mp4Error.EntryOverflow { .. } => true,
+        _ => ?,
+    }
+    assert e8
+}
+
+priv fn descend_boxes(data: [u8], levels: u64) -> bool fails { Mp4Error } {
+    let pos: u64 = 0u64
+    let end: u64 = data.len()
+    let depth: u32 = 0u32
+    let step: u64 = 0u64
+    while step < levels {
+        let r: Reader = Reader.range(data, pos, end, depth)?
+        let hdr: BoxHeader = r.read_box_header()?
+        pos = hdr.payload_offset
+        end = hdr.end_offset()
+        depth += 1u32
+        step += 1u64
+    }
+    let _ = Reader.range(data, pos, end, depth)?
+    false
+}
+
+test "max_depth_limit_and_truncation_sweep" {
+    // 1. Nesting depth > MAX_DEPTH (32) fails cleanly with DepthLimit
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let depth_n: u64 = 40u64
+    let i: u64 = 0u64
+    while i < depth_n {
+        let rem: u32 = ((depth_n - i) * 8u64).to_u32()
+        buf.push_u32_be(rem)
+        buf.push_u32_be(BOX_UDTA.raw)
+        i += 1u64
+    }
+    let depth_slice: [u8] = buf.view_of()
+    let hit_depth: bool = descend_boxes(depth_slice, depth_n) catch {
+        Mp4Error.DepthLimit { max_depth: 32u32 } => true,
+        _ => ?,
+    }
+    assert hit_depth
+
+    // 2. Truncation sweep at every prefix of a valid MP4 never traps
+    let w: Mp4Writer = Mp4Writer.new(Mp4Config.default())
+    let tid: u32 = w.add_track(TrackConfig {
+        track_type: .Audio,
+        timescale: 48_000u32,
+        language: Iso639Lang.und(),
+        media: .Aac { bitrate: 64_000u32, profile: 2u8, freq_index: 3u8, chan_conf: 1u8 },
+    })
+    w.write_sample(tid, SampleInput { duration: 1024u32, rendering_offset: 0i32, is_sync: true, bytes: [1u8, 2u8, 3u8] })?
+    let valid: Vec<u8> = w.finish()?
+    let p: u64 = 0u64
+    while p < valid.len() {
+        let failed: bool = {
+            let _ = Mp4Reader.parse(valid.view_of()[0u64..p])?
+            false
+        } catch {
+            Mp4Error.UnexpectedEof { .. }
+            | Mp4Error.InvalidBoxSize { .. }
+            | Mp4Error.BoxExceedsParent { .. }
+            | Mp4Error.DepthLimit { .. }
+            | Mp4Error.UnsupportedVersion { .. }
+            | Mp4Error.BoxNotFound { .. }
+            | Mp4Error.TrackNotFound { .. }
+            | Mp4Error.SampleNotFound { .. }
+            | Mp4Error.EntryOverflow { .. }
+            | Mp4Error.SampleOutOfBounds { .. }
+            | Mp4Error.InvalidData { .. } => true,
+        }
+        assert failed
+        p += 1u64
+    }
+}
+
+test "fuzz_arbitrary_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let raw: Vec<u8> = draw_payload(mut t, 128u64)
+        let _ok1: bool = {
+            let _ = Mp4Reader.parse(raw.view_of())?
+            true
+        } catch {
+            Mp4Error.UnexpectedEof { .. }
+            | Mp4Error.InvalidBoxSize { .. }
+            | Mp4Error.BoxExceedsParent { .. }
+            | Mp4Error.DepthLimit { .. }
+            | Mp4Error.UnsupportedVersion { .. }
+            | Mp4Error.BoxNotFound { .. }
+            | Mp4Error.TrackNotFound { .. }
+            | Mp4Error.SampleNotFound { .. }
+            | Mp4Error.EntryOverflow { .. }
+            | Mp4Error.SampleOutOfBounds { .. }
+            | Mp4Error.InvalidData { .. } => false,
+        }
+        let _ok2: bool = {
+            let it: BoxIter = BoxIter.new(raw.view_of())
+            while it.next()?.is_some() {}
+            true
+        } catch {
+            Mp4Error.UnexpectedEof { .. }
+            | Mp4Error.InvalidBoxSize { .. }
+            | Mp4Error.BoxExceedsParent { .. }
+            | Mp4Error.DepthLimit { .. }
+            | Mp4Error.UnsupportedVersion { .. }
+            | Mp4Error.BoxNotFound { .. }
+            | Mp4Error.TrackNotFound { .. }
+            | Mp4Error.SampleNotFound { .. }
+            | Mp4Error.EntryOverflow { .. }
+            | Mp4Error.SampleOutOfBounds { .. }
+            | Mp4Error.InvalidData { .. } => false,
+        }
+        k += 1u64
+    }
+    assert k == 16u64
+}

@@ -1,0 +1,1833 @@
+/// ISOBMFF Sample Table (`stbl`) and Codec Sample Entry boxes (`stsd`, `avc1`/`avcC`,
+/// `hev1`/`hvc1`/`hvcC`, `vp09`/`vpcC`, `av01`/`av1C`, `mp4a`/`esds`, `Opus`/`dOps`,
+/// `tx3g`, `stts`, `ctts`, `stsc`, `stsz`, `stco`, `co64`, `stss`).
+namespace mp4_isobmff
+
+// ---------------------------------------------------------------------------
+// AvcCBox & Avc1Box (H.264 / AVC, ISO/IEC 14496-15)
+// ---------------------------------------------------------------------------
+
+/// AVC Decoder Configuration Record (`avcC`).
+@derive(Eq)
+pub struct AvcCBox {
+    pub configuration_version: u8
+    pub avc_profile_indication: u8
+    pub profile_compatibility: u8
+    pub avc_level_indication: u8
+    pub length_size_minus_one: u8
+    pub sequence_parameter_sets: Vec<Vec<u8>>
+    pub picture_parameter_sets: Vec<Vec<u8>>
+}
+
+pub fn AvcCBox.default() -> AvcCBox {
+    AvcCBox {
+        configuration_version: 1u8,
+        avc_profile_indication: 0u8,
+        profile_compatibility: 0u8,
+        avc_level_indication: 0u8,
+        length_size_minus_one: 3u8,
+        sequence_parameter_sets: [],
+        picture_parameter_sets: [],
+    }
+}
+
+pub fn AvcCBox.from_sps_pps(sps: [u8], pps: [u8]) -> AvcCBox {
+    let prof: u8 = if sps.len() > 1u64 { sps[1u64] } else { 0u8 }
+    let compat: u8 = if sps.len() > 2u64 { sps[2u64] } else { 0u8 }
+    let level: u8 = if sps.len() > 3u64 { sps[3u64] } else { 0u8 }
+    let sps_list: Vec<Vec<u8>> = []
+    if sps.len() > 0u64 {
+        sps_list.push(sps.to_vec())
+    }
+    let pps_list: Vec<Vec<u8>> = []
+    if pps.len() > 0u64 {
+        pps_list.push(pps.to_vec())
+    }
+    AvcCBox {
+        configuration_version: 1u8,
+        avc_profile_indication: prof,
+        profile_compatibility: compat,
+        avc_level_indication: level,
+        length_size_minus_one: 3u8,
+        sequence_parameter_sets: sps_list,
+        picture_parameter_sets: pps_list,
+    }
+}
+
+pub fn AvcCBox.box_size(b: AvcCBox) -> u64 {
+    let size: u64 = HEADER_SIZE + 7u64
+    let i: u64 = 0u64
+    while i < b.sequence_parameter_sets.len() {
+        size += 2u64 + b.sequence_parameter_sets[i].len()
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < b.picture_parameter_sets.len() {
+        size += 2u64 + b.picture_parameter_sets[j].len()
+        j += 1u64
+    }
+    size
+}
+
+pub fn AvcCBox.decode(mut r: Reader) -> AvcCBox fails { Mp4Error } {
+    let configuration_version: u8 = r.read_u8()?
+    let avc_profile_indication: u8 = r.read_u8()?
+    let profile_compatibility: u8 = r.read_u8()?
+    let avc_level_indication: u8 = r.read_u8()?
+    let length_size_minus_one: u8 = r.read_u8()? & 0x03u8
+    let num_sps: u64 = (r.read_u8()? & 0x1Fu8).to_u64()
+    check_table_bounds(BOX_AVCC, num_sps, 2u64, r.remaining())?
+    let sps_list: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(num_sps)
+    let i: u64 = 0u64
+    while i < num_sps {
+        let nlen: u64 = r.read_u16_be()?.to_u64()
+        sps_list.push(r.read_bytes_vec(nlen)?)
+        i += 1u64
+    }
+    let num_pps: u64 = r.read_u8()?.to_u64()
+    check_table_bounds(BOX_AVCC, num_pps, 2u64, r.remaining())?
+    let pps_list: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(num_pps)
+    let j: u64 = 0u64
+    while j < num_pps {
+        let nlen: u64 = r.read_u16_be()?.to_u64()
+        pps_list.push(r.read_bytes_vec(nlen)?)
+        j += 1u64
+    }
+    AvcCBox {
+        configuration_version,
+        avc_profile_indication,
+        profile_compatibility,
+        avc_level_indication,
+        length_size_minus_one,
+        sequence_parameter_sets: sps_list,
+        picture_parameter_sets: pps_list,
+    }
+}
+
+pub fn AvcCBox.encode(b: AvcCBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_AVCC)
+    out.push_byte(b.configuration_version)
+    out.push_byte(b.avc_profile_indication)
+    out.push_byte(b.profile_compatibility)
+    out.push_byte(b.avc_level_indication)
+    out.push_byte((b.length_size_minus_one & 0x03u8) | 0xFCu8)
+    let n_sps: u8 = (b.sequence_parameter_sets.len().to_u8() & 0x1Fu8) | 0xE0u8
+    out.push_byte(n_sps)
+    let i: u64 = 0u64
+    while i < b.sequence_parameter_sets.len() {
+        let nal: [u8] = b.sequence_parameter_sets[i].view_of()
+        out.push_u16_be(nal.len().to_u16())
+        out.push_bytes(nal)
+        i += 1u64
+    }
+    out.push_byte(b.picture_parameter_sets.len().to_u8())
+    let j: u64 = 0u64
+    while j < b.picture_parameter_sets.len() {
+        let nal: [u8] = b.picture_parameter_sets[j].view_of()
+        out.push_u16_be(nal.len().to_u16())
+        out.push_bytes(nal)
+        j += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// AVC Visual Sample Entry (`avc1`).
+@derive(Eq)
+pub struct Avc1Box {
+    pub data_reference_index: u16
+    pub width: u16
+    pub height: u16
+    pub horizresolution: FixedPointU16
+    pub vertresolution: FixedPointU16
+    pub frame_count: u16
+    pub depth: u16
+    pub avcc: AvcCBox
+}
+
+pub fn Avc1Box.default() -> Avc1Box {
+    Avc1Box {
+        data_reference_index: 1u16,
+        width: 0u16,
+        height: 0u16,
+        horizresolution: FixedPointU16.new(0x48u16),
+        vertresolution: FixedPointU16.new(0x48u16),
+        frame_count: 1u16,
+        depth: 0x0018u16,
+        avcc: AvcCBox.default(),
+    }
+}
+
+pub fn Avc1Box.box_size(b: Avc1Box) -> u64 {
+    HEADER_SIZE + 78u64 + b.avcc.box_size()
+}
+
+pub fn Avc1Box.decode(mut r: Reader) -> Avc1Box fails { Mp4Error } {
+    r.skip(6u64)? // reserved
+    let data_reference_index: u16 = r.read_u16_be()?
+    r.skip(16u64)? // pre_defined + reserved + pre_defined[3]
+    let width: u16 = r.read_u16_be()?
+    let height: u16 = r.read_u16_be()?
+    let horizresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    let vertresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    r.skip(4u64)? // reserved
+    let frame_count: u16 = r.read_u16_be()?
+    r.skip(32u64)? // compressorname
+    let depth: u16 = r.read_u16_be()?
+    r.skip(2u64)? // pre_defined = -1
+
+    let avcc: Option<AvcCBox> = .None
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_AVCC {
+            let sub: Reader = r.child(hdr)?
+            avcc = .Some(AvcCBox.decode(mut sub)?)
+            r.seek(hdr.end_offset())?
+            break
+        }
+        r.seek(hdr.end_offset())?
+    }
+    let .Some(found_avcc) = avcc else {
+        fail .InvalidData { offset: r.pos(), reason: .AvcCMissing }
+    }
+    Avc1Box {
+        data_reference_index,
+        width,
+        height,
+        horizresolution,
+        vertresolution,
+        frame_count,
+        depth,
+        avcc: found_avcc,
+    }
+}
+
+pub fn Avc1Box.encode(b: Avc1Box, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_AVC1)
+    write_zeros(mut out, 6u64)
+    out.push_u16_be(b.data_reference_index)
+    write_zeros(mut out, 16u64)
+    out.push_u16_be(b.width)
+    out.push_u16_be(b.height)
+    out.push_u32_be(b.horizresolution.raw)
+    out.push_u32_be(b.vertresolution.raw)
+    out.push_u32_be(0u32)
+    out.push_u16_be(b.frame_count)
+    write_zeros(mut out, 32u64)
+    out.push_u16_be(b.depth)
+    out.push_u16_be(0xFFFFu16)
+    b.avcc.encode(mut out)
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// HvcCBox & Hev1Box (H.265 / HEVC — both `hev1` and `hvc1`)
+// ---------------------------------------------------------------------------
+
+/// One NAL array inside `hvcC`.
+@derive(Eq)
+pub struct HvcCArray {
+    pub completeness: bool
+    pub nal_unit_type: u8
+    pub nalus: Vec<Vec<u8>>
+}
+
+/// HEVC Decoder Configuration Record (`hvcC`).
+@derive(Eq)
+pub struct HvcCBox {
+    pub configuration_version: u8
+    pub general_profile_space: u8
+    pub general_tier_flag: bool
+    pub general_profile_idc: u8
+    pub general_profile_compatibility_flags: u32
+    pub general_constraint_indicator_flag: u64
+    pub general_level_idc: u8
+    pub min_spatial_segmentation_idc: u16
+    pub parallelism_type: u8
+    pub chroma_format_idc: u8
+    pub bit_depth_luma_minus8: u8
+    pub bit_depth_chroma_minus8: u8
+    pub avg_frame_rate: u16
+    pub constant_frame_rate: u8
+    pub num_temporal_layers: u8
+    pub temporal_id_nested: bool
+    pub length_size_minus_one: u8
+    pub arrays: Vec<HvcCArray>
+}
+
+pub fn HvcCBox.default() -> HvcCBox {
+    HvcCBox {
+        configuration_version: 1u8,
+        general_profile_space: 0u8,
+        general_tier_flag: false,
+        general_profile_idc: 1u8,
+        general_profile_compatibility_flags: 0u32,
+        general_constraint_indicator_flag: 0u64,
+        general_level_idc: 0u8,
+        min_spatial_segmentation_idc: 0u16,
+        parallelism_type: 0u8,
+        chroma_format_idc: 1u8,
+        bit_depth_luma_minus8: 0u8,
+        bit_depth_chroma_minus8: 0u8,
+        avg_frame_rate: 0u16,
+        constant_frame_rate: 0u8,
+        num_temporal_layers: 1u8,
+        temporal_id_nested: true,
+        length_size_minus_one: 3u8,
+        arrays: [],
+    }
+}
+
+pub fn HvcCBox.decode(mut r: Reader) -> HvcCBox fails { Mp4Error } {
+    let configuration_version: u8 = r.read_u8()?
+    let p0: u8 = r.read_u8()?
+    let general_profile_space: u8 = (p0 >> 6u8) & 0x03u8
+    let general_tier_flag: bool = ((p0 >> 5u8) & 0x01u8) != 0u8
+    let general_profile_idc: u8 = p0 & 0x1Fu8
+    let general_profile_compatibility_flags: u32 = r.read_u32_be()?
+    let general_constraint_indicator_flag: u64 = r.read_u48_be()?
+    let general_level_idc: u8 = r.read_u8()?
+    let min_spatial_segmentation_idc: u16 = r.read_u16_be()? & 0x0FFFu16
+    let parallelism_type: u8 = r.read_u8()? & 0x03u8
+    let chroma_format_idc: u8 = r.read_u8()? & 0x03u8
+    let bit_depth_luma_minus8: u8 = r.read_u8()? & 0x07u8
+    let bit_depth_chroma_minus8: u8 = r.read_u8()? & 0x07u8
+    let avg_frame_rate: u16 = r.read_u16_be()?
+    let p1: u8 = r.read_u8()?
+    let constant_frame_rate: u8 = (p1 >> 6u8) & 0x03u8
+    let num_temporal_layers: u8 = (p1 >> 3u8) & 0x07u8
+    let temporal_id_nested: bool = ((p1 >> 2u8) & 0x01u8) != 0u8
+    let length_size_minus_one: u8 = p1 & 0x03u8
+    let num_arrays: u64 = r.read_u8()?.to_u64()
+    check_table_bounds(BOX_HVCC, num_arrays, 3u64, r.remaining())?
+    let arrays: Vec<HvcCArray> = Vec.with_capacity<HvcCArray>(num_arrays)
+    let i: u64 = 0u64
+    while i < num_arrays {
+        let ab: u8 = r.read_u8()?
+        let num_nalus: u64 = r.read_u16_be()?.to_u64()
+        check_table_bounds(BOX_HVCC, num_nalus, 2u64, r.remaining())?
+        let nalus: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(num_nalus)
+        let j: u64 = 0u64
+        while j < num_nalus {
+            let nlen: u64 = r.read_u16_be()?.to_u64()
+            nalus.push(r.read_bytes_vec(nlen)?)
+            j += 1u64
+        }
+        arrays.push(HvcCArray {
+            completeness: (ab & 0x80u8) != 0u8,
+            nal_unit_type: ab & 0x3Fu8,
+            nalus,
+        })
+        i += 1u64
+    }
+    HvcCBox {
+        configuration_version,
+        general_profile_space,
+        general_tier_flag,
+        general_profile_idc,
+        general_profile_compatibility_flags,
+        general_constraint_indicator_flag,
+        general_level_idc,
+        min_spatial_segmentation_idc,
+        parallelism_type,
+        chroma_format_idc,
+        bit_depth_luma_minus8,
+        bit_depth_chroma_minus8,
+        avg_frame_rate,
+        constant_frame_rate,
+        num_temporal_layers,
+        temporal_id_nested,
+        length_size_minus_one,
+        arrays,
+    }
+}
+
+pub fn HvcCBox.encode(b: HvcCBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_HVCC)
+    out.push_byte(b.configuration_version)
+    let tier: u8 = if b.general_tier_flag { 0x20u8 } else { 0u8 }
+    out.push_byte(((b.general_profile_space & 0x03u8) << 6u8) | tier | (b.general_profile_idc & 0x1Fu8))
+    out.push_u32_be(b.general_profile_compatibility_flags)
+    out.push_u16_be(((b.general_constraint_indicator_flag >> 32u64) & 0xFFFFu64).to_u16())
+    out.push_u32_be((b.general_constraint_indicator_flag & 0xFFFF_FFFFu64).to_u32())
+    out.push_byte(b.general_level_idc)
+    out.push_u16_be((b.min_spatial_segmentation_idc & 0x0FFFu16) | 0xF000u16)
+    out.push_byte((b.parallelism_type & 0x03u8) | 0xFCu8)
+    out.push_byte((b.chroma_format_idc & 0x03u8) | 0xFCu8)
+    out.push_byte((b.bit_depth_luma_minus8 & 0x07u8) | 0xF8u8)
+    out.push_byte((b.bit_depth_chroma_minus8 & 0x07u8) | 0xF8u8)
+    out.push_u16_be(b.avg_frame_rate)
+    let nested: u8 = if b.temporal_id_nested { 0x04u8 } else { 0u8 }
+    out.push_byte(
+        ((b.constant_frame_rate & 0x03u8) << 6u8)
+            | ((b.num_temporal_layers & 0x07u8) << 3u8)
+            | nested
+            | (b.length_size_minus_one & 0x03u8)
+    )
+    out.push_byte(b.arrays.len().to_u8())
+    let i: u64 = 0u64
+    while i < b.arrays.len() {
+        let comp: u8 = if b.arrays[i].completeness { 0x80u8 } else { 0u8 }
+        out.push_byte(comp | (b.arrays[i].nal_unit_type & 0x3Fu8))
+        out.push_u16_be(b.arrays[i].nalus.len().to_u16())
+        let j: u64 = 0u64
+        while j < b.arrays[i].nalus.len() {
+            let nal: [u8] = b.arrays[i].nalus[j].view_of()
+            out.push_u16_be(nal.len().to_u16())
+            out.push_bytes(nal)
+            j += 1u64
+        }
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// HEVC Visual Sample Entry (`hev1` or `hvc1`).
+@derive(Eq)
+pub struct Hev1Box {
+    /// Either `BOX_HEV1` (`"hev1"`) or `BOX_HVC1` (`"hvc1"`).
+    pub codec_tag: FourCC
+    pub data_reference_index: u16
+    pub width: u16
+    pub height: u16
+    pub horizresolution: FixedPointU16
+    pub vertresolution: FixedPointU16
+    pub frame_count: u16
+    pub depth: u16
+    pub hvcc: HvcCBox
+}
+
+pub fn Hev1Box.decode(mut r: Reader, codec_tag: FourCC) -> Hev1Box fails { Mp4Error } {
+    r.skip(6u64)?
+    let data_reference_index: u16 = r.read_u16_be()?
+    r.skip(16u64)?
+    let width: u16 = r.read_u16_be()?
+    let height: u16 = r.read_u16_be()?
+    let horizresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    let vertresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    r.skip(4u64)?
+    let frame_count: u16 = r.read_u16_be()?
+    r.skip(32u64)?
+    let depth: u16 = r.read_u16_be()?
+    r.skip(2u64)?
+
+    let hvcc: Option<HvcCBox> = .None
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_HVCC {
+            let sub: Reader = r.child(hdr)?
+            hvcc = .Some(HvcCBox.decode(mut sub)?)
+            r.seek(hdr.end_offset())?
+            break
+        }
+        r.seek(hdr.end_offset())?
+    }
+    let .Some(found_hvcc) = hvcc else {
+        fail .InvalidData { offset: r.pos(), reason: .HvcCMissing }
+    }
+    Hev1Box {
+        codec_tag,
+        data_reference_index,
+        width,
+        height,
+        horizresolution,
+        vertresolution,
+        frame_count,
+        depth,
+        hvcc: found_hvcc,
+    }
+}
+
+pub fn Hev1Box.encode(b: Hev1Box, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, b.codec_tag)
+    write_zeros(mut out, 6u64)
+    out.push_u16_be(b.data_reference_index)
+    write_zeros(mut out, 16u64)
+    out.push_u16_be(b.width)
+    out.push_u16_be(b.height)
+    out.push_u32_be(b.horizresolution.raw)
+    out.push_u32_be(b.vertresolution.raw)
+    out.push_u32_be(0u32)
+    out.push_u16_be(b.frame_count)
+    write_zeros(mut out, 32u64)
+    out.push_u16_be(b.depth)
+    out.push_u16_be(0xFFFFu16)
+    b.hvcc.encode(mut out)
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// Vp09Box / VpccBox (VP9) & Av01Box / Av1CBox (AV1)
+// ---------------------------------------------------------------------------
+
+/// VP9 Codec Configuration Box (`vpcC`).
+@derive(Copy, Eq, Show)
+pub struct VpccBox {
+    pub version: u8
+    pub flags: u32
+    pub profile: u8
+    pub level: u8
+    pub bit_depth: u8
+    pub chroma_subsampling: u8
+    pub video_full_range_flag: bool
+    pub color_primaries: u8
+    pub transfer_characteristics: u8
+    pub matrix_coefficients: u8
+    pub codec_initialization_data_size: u16
+}
+
+pub fn VpccBox.decode(mut r: Reader) -> VpccBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let profile: u8 = r.read_u8()?
+    let level: u8 = r.read_u8()?
+    let packed: u8 = r.read_u8()?
+    let bit_depth: u8 = (packed >> 4u8) & 0x0Fu8
+    let chroma_subsampling: u8 = (packed >> 1u8) & 0x07u8
+    let video_full_range_flag: bool = (packed & 0x01u8) != 0u8
+    let color_primaries: u8 = r.read_u8()?
+    let transfer_characteristics: u8 = r.read_u8()?
+    let matrix_coefficients: u8 = r.read_u8()?
+    let codec_initialization_data_size: u16 = r.read_u16_be()?
+    VpccBox {
+        version: fh.version,
+        flags: fh.flags,
+        profile,
+        level,
+        bit_depth,
+        chroma_subsampling,
+        video_full_range_flag,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        codec_initialization_data_size,
+    }
+}
+
+pub fn VpccBox.encode(b: VpccBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_VPCC)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_byte(b.profile)
+    out.push_byte(b.level)
+    let fr: u8 = if b.video_full_range_flag { 1u8 } else { 0u8 }
+    out.push_byte(((b.bit_depth & 0x0Fu8) << 4u8) | ((b.chroma_subsampling & 0x07u8) << 1u8) | fr)
+    out.push_byte(b.color_primaries)
+    out.push_byte(b.transfer_characteristics)
+    out.push_byte(b.matrix_coefficients)
+    out.push_u16_be(b.codec_initialization_data_size)
+    finish_box(mut out, start)
+}
+
+/// VP9 Visual Sample Entry (`vp09`).
+@derive(Copy, Eq, Show)
+pub struct Vp09Box {
+    pub data_reference_index: u16
+    pub width: u16
+    pub height: u16
+    pub horizresolution: FixedPointU16
+    pub vertresolution: FixedPointU16
+    pub frame_count: u16
+    pub depth: u16
+    pub vpcc: VpccBox
+}
+
+pub fn Vp09Box.decode(mut r: Reader) -> Vp09Box fails { Mp4Error } {
+    r.skip(6u64)?
+    let data_reference_index: u16 = r.read_u16_be()?
+    r.skip(16u64)?
+    let width: u16 = r.read_u16_be()?
+    let height: u16 = r.read_u16_be()?
+    let horizresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    let vertresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    r.skip(4u64)?
+    let frame_count: u16 = r.read_u16_be()?
+    r.skip(32u64)?
+    let depth: u16 = r.read_u16_be()?
+    r.skip(2u64)?
+
+    let vpcc: Option<VpccBox> = .None
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_VPCC {
+            let sub: Reader = r.child(hdr)?
+            vpcc = .Some(VpccBox.decode(mut sub)?)
+            r.seek(hdr.end_offset())?
+            break
+        }
+        r.seek(hdr.end_offset())?
+    }
+    let .Some(found_vpcc) = vpcc else {
+        fail .InvalidData { offset: r.pos(), reason: .VpcCMissing }
+    }
+    Vp09Box {
+        data_reference_index,
+        width,
+        height,
+        horizresolution,
+        vertresolution,
+        frame_count,
+        depth,
+        vpcc: found_vpcc,
+    }
+}
+
+pub fn Vp09Box.encode(b: Vp09Box, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_VP09)
+    write_zeros(mut out, 6u64)
+    out.push_u16_be(b.data_reference_index)
+    write_zeros(mut out, 16u64)
+    out.push_u16_be(b.width)
+    out.push_u16_be(b.height)
+    out.push_u32_be(b.horizresolution.raw)
+    out.push_u32_be(b.vertresolution.raw)
+    out.push_u32_be(0u32)
+    out.push_u16_be(b.frame_count)
+    write_zeros(mut out, 32u64)
+    out.push_u16_be(b.depth)
+    out.push_u16_be(0xFFFFu16)
+    b.vpcc.encode(mut out)
+    finish_box(mut out, start)
+}
+
+/// AV1 Codec Configuration Record (`av1C`).
+@derive(Eq)
+pub struct Av1CBox {
+    pub version: u8
+    pub seq_profile: u8
+    pub seq_level_idx_0: u8
+    pub seq_tier_0: bool
+    pub high_bitdepth: bool
+    pub twelve_bit: bool
+    pub monochrome: bool
+    pub chroma_subsampling_x: bool
+    pub chroma_subsampling_y: bool
+    pub chroma_sample_position: u8
+    pub config_obus: Vec<u8>
+}
+
+pub fn Av1CBox.decode(mut r: Reader) -> Av1CBox fails { Mp4Error } {
+    let b0: u8 = r.read_u8()?
+    let b1: u8 = r.read_u8()?
+    let b2: u8 = r.read_u8()?
+    let _b3: u8 = r.read_u8()?
+    let config_obus: Vec<u8> = r.read_bytes_vec(r.remaining())?
+    Av1CBox {
+        version: b0 & 0x7Fu8,
+        seq_profile: (b1 >> 5u8) & 0x07u8,
+        seq_level_idx_0: b1 & 0x1Fu8,
+        seq_tier_0: (b2 & 0x80u8) != 0u8,
+        high_bitdepth: (b2 & 0x40u8) != 0u8,
+        twelve_bit: (b2 & 0x20u8) != 0u8,
+        monochrome: (b2 & 0x10u8) != 0u8,
+        chroma_subsampling_x: (b2 & 0x08u8) != 0u8,
+        chroma_subsampling_y: (b2 & 0x04u8) != 0u8,
+        chroma_sample_position: b2 & 0x03u8,
+        config_obus,
+    }
+}
+
+pub fn Av1CBox.encode(b: Av1CBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_AV1C)
+    out.push_byte(0x80u8 | (b.version & 0x7Fu8))
+    out.push_byte(((b.seq_profile & 0x07u8) << 5u8) | (b.seq_level_idx_0 & 0x1Fu8))
+    let b2: u8 = (if b.seq_tier_0 { 0x80u8 } else { 0u8 })
+        | (if b.high_bitdepth { 0x40u8 } else { 0u8 })
+        | (if b.twelve_bit { 0x20u8 } else { 0u8 })
+        | (if b.monochrome { 0x10u8 } else { 0u8 })
+        | (if b.chroma_subsampling_x { 0x08u8 } else { 0u8 })
+        | (if b.chroma_subsampling_y { 0x04u8 } else { 0u8 })
+        | (b.chroma_sample_position & 0x03u8)
+    out.push_byte(b2)
+    out.push_byte(0u8)
+    out.push_bytes(b.config_obus.view_of())
+    finish_box(mut out, start)
+}
+
+/// AV1 Visual Sample Entry (`av01`).
+@derive(Eq)
+pub struct Av01Box {
+    pub data_reference_index: u16
+    pub width: u16
+    pub height: u16
+    pub horizresolution: FixedPointU16
+    pub vertresolution: FixedPointU16
+    pub frame_count: u16
+    pub depth: u16
+    pub av1c: Av1CBox
+}
+
+pub fn Av01Box.decode(mut r: Reader) -> Av01Box fails { Mp4Error } {
+    r.skip(6u64)?
+    let data_reference_index: u16 = r.read_u16_be()?
+    r.skip(16u64)?
+    let width: u16 = r.read_u16_be()?
+    let height: u16 = r.read_u16_be()?
+    let horizresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    let vertresolution: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    r.skip(4u64)?
+    let frame_count: u16 = r.read_u16_be()?
+    r.skip(32u64)?
+    let depth: u16 = r.read_u16_be()?
+    r.skip(2u64)?
+
+    let av1c: Option<Av1CBox> = .None
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_AV1C {
+            let sub: Reader = r.child(hdr)?
+            av1c = .Some(Av1CBox.decode(mut sub)?)
+            r.seek(hdr.end_offset())?
+            break
+        }
+        r.seek(hdr.end_offset())?
+    }
+    let .Some(found) = av1c else {
+        fail .InvalidData { offset: r.pos(), reason: .Av1CMissing }
+    }
+    Av01Box {
+        data_reference_index,
+        width,
+        height,
+        horizresolution,
+        vertresolution,
+        frame_count,
+        depth,
+        av1c: found,
+    }
+}
+
+pub fn Av01Box.encode(b: Av01Box, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_AV01)
+    write_zeros(mut out, 6u64)
+    out.push_u16_be(b.data_reference_index)
+    write_zeros(mut out, 16u64)
+    out.push_u16_be(b.width)
+    out.push_u16_be(b.height)
+    out.push_u32_be(b.horizresolution.raw)
+    out.push_u32_be(b.vertresolution.raw)
+    out.push_u32_be(0u32)
+    out.push_u16_be(b.frame_count)
+    write_zeros(mut out, 32u64)
+    out.push_u16_be(b.depth)
+    out.push_u16_be(0xFFFFu16)
+    b.av1c.encode(mut out)
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// EsdsBox & Mp4aBox (MPEG-4 Audio / AAC, ISO/IEC 14496-1 & 14496-14)
+// ---------------------------------------------------------------------------
+
+/// AudioSpecificConfig fields parsed from tag `0x05` (`DecoderSpecificInfo`).
+@derive(Copy, Eq, Show)
+pub struct DecoderSpecificDescriptor {
+    pub profile: u8
+    pub freq_index: u8
+    pub chan_conf: u8
+    /// Explicit 24-bit sampling frequency when `freq_index == 15` (0 otherwise).
+    pub explicit_sample_rate: u32
+}
+
+pub fn DecoderSpecificDescriptor.default() -> DecoderSpecificDescriptor {
+    DecoderSpecificDescriptor {
+        profile: 2u8,
+        freq_index: 3u8,
+        chan_conf: 2u8,
+        explicit_sample_rate: 0u32,
+    }
+}
+
+/// MPEG-4 `DecoderConfigDescriptor` (tag `0x04`).
+@derive(Copy, Eq, Show)
+pub struct DecoderConfigDescriptor {
+    pub object_type_indication: u8
+    pub stream_type: u8
+    pub up_stream: u8
+    pub buffer_size_db: u32
+    pub max_bitrate: u32
+    pub avg_bitrate: u32
+    pub dec_specific: DecoderSpecificDescriptor
+}
+
+pub fn DecoderConfigDescriptor.default() -> DecoderConfigDescriptor {
+    DecoderConfigDescriptor {
+        object_type_indication: 0x40u8,
+        stream_type: 0x05u8,
+        up_stream: 0u8,
+        buffer_size_db: 0u32,
+        max_bitrate: 0u32,
+        avg_bitrate: 0u32,
+        dec_specific: DecoderSpecificDescriptor.default(),
+    }
+}
+
+/// MPEG-4 `SLConfigDescriptor` (tag `0x06`).
+@derive(Copy, Eq, Show)
+pub struct SLConfigDescriptor {
+    pub predefined: u8
+}
+
+/// MPEG-4 Elementary Stream Descriptor (`ES_Descriptor`, tag `0x03`).
+@derive(Copy, Eq, Show)
+pub struct ESDescriptor {
+    pub es_id: u16
+    pub dec_config: DecoderConfigDescriptor
+    pub sl_config: SLConfigDescriptor
+}
+
+pub fn ESDescriptor.default() -> ESDescriptor {
+    ESDescriptor {
+        es_id: 1u16,
+        dec_config: DecoderConfigDescriptor.default(),
+        sl_config: SLConfigDescriptor { predefined: 2u8 },
+    }
+}
+
+/// Elementary Stream Descriptor Box (`esds`).
+@derive(Copy, Eq, Show)
+pub struct EsdsBox {
+    pub version: u8
+    pub flags: u32
+    pub es_desc: ESDescriptor
+}
+
+pub fn EsdsBox.default() -> EsdsBox {
+    EsdsBox {
+        version: 0u8,
+        flags: 0u32,
+        es_desc: ESDescriptor.default(),
+    }
+}
+
+priv fn read_desc_header(mut r: Reader) -> (u8, u32) fails { Mp4Error } {
+    let tag: u8 = r.read_u8()?
+    let size: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 4u32 {
+        let b: u8 = r.read_u8()?
+        size = (size << 7u32) | (b & 0x7Fu8).to_u32()
+        if (b & 0x80u8) == 0u8 {
+            break
+        }
+        i += 1u32
+    }
+    (tag, size)
+}
+
+priv fn write_desc_header(mut out: std.bytes.Bytes, tag: u8, size: u32) {
+    out.push_byte(tag)
+    if size <= 0x7Fu32 {
+        out.push_byte(size.to_u8())
+    } else if size <= 0x3FFFu32 {
+        out.push_byte(((size >> 7u32) & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte((size & 0x7Fu32).to_u8())
+    } else if size <= 0x1F_FFFFu32 {
+        out.push_byte(((size >> 14u32) & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte(((size >> 7u32) & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte((size & 0x7Fu32).to_u8())
+    } else {
+        out.push_byte(((size >> 21u32) & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte(((size >> 14u32) & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte(((size >> 7u32) & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte((size & 0x7Fu32).to_u8())
+    }
+}
+
+priv fn decode_decoder_specific(mut r: Reader) -> DecoderSpecificDescriptor fails { Mp4Error } {
+    let byte_a: u8 = r.read_u8()?
+    let byte_b: u8 = r.read_u8()?
+    let raw_profile: u8 = byte_a >> 3u8
+    let profile: u8 = raw_profile
+    let freq_index: u8 = 0u8
+    let chan_conf: u8 = 0u8
+    let explicit_sample_rate: u32 = 0u32
+
+    if raw_profile == 31u8 {
+        profile = 32u8 + (((byte_a & 0x07u8) << 3u8) | (byte_b >> 5u8))
+        freq_index = (byte_b >> 1u8) & 0x0Fu8
+        if freq_index == 15u8 {
+            let sr_and_ch: u32 = r.read_u24_be()?
+            let ext: u8 = r.read_u8()?
+            explicit_sample_rate = (((byte_b & 0x01u8).to_u32()) << 23u32) | (sr_and_ch >> 1u32)
+            chan_conf = (((sr_and_ch & 0x01u32).to_u8()) << 3u8) | ((ext >> 5u8) & 0x07u8)
+        } else {
+            let byte_c: u8 = r.read_u8()?
+            chan_conf = ((byte_b & 0x01u8) << 3u8) | ((byte_c >> 5u8) & 0x07u8)
+        }
+    } else {
+        freq_index = ((byte_a & 0x07u8) << 1u8) | (byte_b >> 7u8)
+        if freq_index == 15u8 {
+            let b2: u8 = r.read_u8()?
+            let b3: u8 = r.read_u8()?
+            let b4: u8 = r.read_u8()?
+            explicit_sample_rate = ((byte_b & 0x7Fu8).to_u32() << 17u32)
+                | (b2.to_u32() << 9u32)
+                | (b3.to_u32() << 1u32)
+                | ((b4 >> 7u8).to_u32())
+            chan_conf = (b4 >> 3u8) & 0x0Fu8
+        } else {
+            chan_conf = (byte_b >> 3u8) & 0x0Fu8
+        }
+    }
+
+    DecoderSpecificDescriptor {
+        profile,
+        freq_index,
+        chan_conf,
+        explicit_sample_rate,
+    }
+}
+
+priv fn decode_decoder_config(mut r: Reader) -> DecoderConfigDescriptor fails { Mp4Error } {
+    let object_type_indication: u8 = r.read_u8()?
+    let byte_a: u8 = r.read_u8()?
+    let stream_type: u8 = (byte_a & 0xFCu8) >> 2u8
+    let up_stream: u8 = byte_a & 0x02u8
+    let buffer_size_db: u32 = r.read_u24_be()?
+    let max_bitrate: u32 = r.read_u32_be()?
+    let avg_bitrate: u32 = r.read_u32_be()?
+    let dec_specific: DecoderSpecificDescriptor = DecoderSpecificDescriptor.default()
+
+    while !r.is_empty() {
+        let (tag, dsize): (u8, u32) = read_desc_header(mut r)?
+        let d64: u64 = dsize.to_u64()
+        if d64 > r.remaining() {
+            fail .UnexpectedEof { offset: r.pos(), needed: d64 }
+        }
+        let next_pos: u64 = r.pos() + d64
+        if tag == 0x05u8 && d64 >= 2u64 {
+            let sub: Reader = Reader.range(r.source(), r.pos(), next_pos, r.depth() + 1u32)?
+            dec_specific = decode_decoder_specific(mut sub)?
+        }
+        r.seek(next_pos)?
+    }
+
+    DecoderConfigDescriptor {
+        object_type_indication,
+        stream_type,
+        up_stream,
+        buffer_size_db,
+        max_bitrate,
+        avg_bitrate,
+        dec_specific,
+    }
+}
+
+priv fn decode_es_descriptor(mut r: Reader) -> ESDescriptor fails { Mp4Error } {
+    let es_id: u16 = r.read_u16_be()?
+    let flags: u8 = r.read_u8()?
+    if (flags & 0x80u8) != 0u8 {
+        r.skip(2u64)? // dependsOn_ES_ID
+    }
+    if (flags & 0x40u8) != 0u8 {
+        let url_len: u64 = r.read_u8()?.to_u64()
+        r.skip(url_len)? // URLstring
+    }
+    if (flags & 0x20u8) != 0u8 {
+        r.skip(2u64)? // OCR_ES_Id
+    }
+
+    let dec_config: DecoderConfigDescriptor = DecoderConfigDescriptor.default()
+    let sl_config: SLConfigDescriptor = SLConfigDescriptor { predefined: 2u8 }
+
+    while !r.is_empty() {
+        let (tag, dsize): (u8, u32) = read_desc_header(mut r)?
+        let d64: u64 = dsize.to_u64()
+        if d64 > r.remaining() {
+            fail .UnexpectedEof { offset: r.pos(), needed: d64 }
+        }
+        let next_pos: u64 = r.pos() + d64
+        if tag == 0x04u8 {
+            let sub: Reader = Reader.range(r.source(), r.pos(), next_pos, r.depth() + 1u32)?
+            dec_config = decode_decoder_config(mut sub)?
+        } else if tag == 0x06u8 && d64 >= 1u64 {
+            let pre: u8 = r.read_u8()?
+            sl_config = SLConfigDescriptor { predefined: pre }
+        }
+        r.seek(next_pos)?
+    }
+
+    ESDescriptor {
+        es_id,
+        dec_config,
+        sl_config,
+    }
+}
+
+pub fn EsdsBox.decode(mut r: Reader) -> EsdsBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let es_desc: Option<ESDescriptor> = .None
+    while !r.is_empty() {
+        let (tag, dsize): (u8, u32) = read_desc_header(mut r)?
+        let d64: u64 = dsize.to_u64()
+        if d64 > r.remaining() {
+            fail .UnexpectedEof { offset: r.pos(), needed: d64 }
+        }
+        let next_pos: u64 = r.pos() + d64
+        if tag == 0x03u8 {
+            let sub: Reader = Reader.range(r.source(), r.pos(), next_pos, r.depth() + 1u32)?
+            es_desc = .Some(decode_es_descriptor(mut sub)?)
+            break
+        }
+        r.seek(next_pos)?
+    }
+    let .Some(found) = es_desc else {
+        fail .InvalidData { offset: r.pos(), reason: .EsDescriptorMissing }
+    }
+    EsdsBox {
+        version: fh.version,
+        flags: fh.flags,
+        es_desc: found,
+    }
+}
+
+pub fn EsdsBox.encode(b: EsdsBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_ESDS)
+    write_full_header(mut out, b.version, b.flags)
+    // ESDescriptor (3 + (2+13+(2+2)) + (2+1) = 25 bytes)
+    write_desc_header(mut out, 0x03u8, 25u32)
+    out.push_u16_be(b.es_desc.es_id)
+    out.push_byte(0u8)
+    // DecoderConfigDescriptor (13 + 2 + 2 = 17 bytes)
+    write_desc_header(mut out, 0x04u8, 17u32)
+    let dc: DecoderConfigDescriptor = b.es_desc.dec_config
+    out.push_byte(dc.object_type_indication)
+    out.push_byte(((dc.stream_type & 0x3Fu8) << 2u8) | (dc.up_stream & 0x02u8) | 0x01u8)
+    out.push_u24_be(dc.buffer_size_db)
+    out.push_u32_be(dc.max_bitrate)
+    out.push_u32_be(dc.avg_bitrate)
+    // DecoderSpecificDescriptor (2 bytes)
+    write_desc_header(mut out, 0x05u8, 2u32)
+    let ds: DecoderSpecificDescriptor = dc.dec_specific
+    out.push_byte(((ds.profile & 0x1Fu8) << 3u8) | ((ds.freq_index >> 1u8) & 0x07u8))
+    out.push_byte(((ds.freq_index & 0x01u8) << 7u8) | ((ds.chan_conf & 0x0Fu8) << 3u8))
+    // SLConfigDescriptor (1 byte)
+    write_desc_header(mut out, 0x06u8, 1u32)
+    out.push_byte(b.es_desc.sl_config.predefined)
+    finish_box(mut out, start)
+}
+
+/// MPEG-4 Audio Sample Entry (`mp4a`).
+@derive(Copy, Eq, Show)
+pub struct Mp4aBox {
+    pub data_reference_index: u16
+    pub channelcount: u16
+    pub samplesize: u16
+    pub samplerate: FixedPointU16
+    pub esds: Option<EsdsBox>
+}
+
+pub fn Mp4aBox.default() -> Mp4aBox {
+    Mp4aBox {
+        data_reference_index: 1u16,
+        channelcount: 2u16,
+        samplesize: 16u16,
+        samplerate: FixedPointU16.new(48000u16),
+        esds: .Some(EsdsBox.default()),
+    }
+}
+
+pub fn Mp4aBox.decode(mut r: Reader) -> Mp4aBox fails { Mp4Error } {
+    r.skip(6u64)? // reserved
+    let data_reference_index: u16 = r.read_u16_be()?
+    let qt_version: u16 = r.read_u16_be()?
+    r.skip(6u64)? // revision + vendor
+    let channelcount: u16 = r.read_u16_be()?
+    let samplesize: u16 = r.read_u16_be()?
+    r.skip(4u64)? // pre_defined + reserved
+    let samplerate: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+
+    if qt_version == 1u16 {
+        r.skip(16u64)? // QuickTime sound sample description v1 extension
+    } else if qt_version == 2u16 {
+        r.skip(36u64)? // QuickTime sound sample description v2 extension
+    }
+
+    let esds: Option<EsdsBox> = .None
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_ESDS {
+            let sub: Reader = r.child(hdr)?
+            esds = .Some(EsdsBox.decode(mut sub)?)
+            r.seek(hdr.end_offset())?
+            break
+        } else if hdr.box_type == BOX_WAVE {
+            let wsub: Reader = r.child(hdr)?
+            while !wsub.is_empty() {
+                let whdr: BoxHeader = wsub.read_box_header()?
+                if whdr.box_type == BOX_ESDS {
+                    let esub: Reader = wsub.child(whdr)?
+                    esds = .Some(EsdsBox.decode(mut esub)?)
+                    break
+                }
+                wsub.seek(whdr.end_offset())?
+            }
+            r.seek(hdr.end_offset())?
+            if esds.is_some() {
+                break
+            }
+        } else {
+            r.seek(hdr.end_offset())?
+        }
+    }
+
+    Mp4aBox {
+        data_reference_index,
+        channelcount,
+        samplesize,
+        samplerate,
+        esds,
+    }
+}
+
+pub fn Mp4aBox.encode(b: Mp4aBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_MP4A)
+    write_zeros(mut out, 6u64)
+    out.push_u16_be(b.data_reference_index)
+    write_zeros(mut out, 8u64)
+    out.push_u16_be(b.channelcount)
+    out.push_u16_be(b.samplesize)
+    out.push_u32_be(0u32)
+    out.push_u32_be(b.samplerate.raw)
+    if b.esds is .Some(es) {
+        es.encode(mut out)
+    }
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// OpusBox / DOpsBox (Opus in ISOBMFF) & Tx3gBox (3GPP Timed Text)
+// ---------------------------------------------------------------------------
+
+/// Opus Specific Box (`dOps`).
+@derive(Copy, Eq, Show)
+pub struct DOpsBox {
+    pub version: u8
+    pub output_channel_count: u8
+    pub pre_skip: u16
+    pub input_sample_rate: u32
+    pub output_gain: i16
+    pub channel_mapping_family: u8
+}
+
+pub fn DOpsBox.decode(mut r: Reader) -> DOpsBox fails { Mp4Error } {
+    let version: u8 = r.read_u8()?
+    let output_channel_count: u8 = r.read_u8()?
+    let pre_skip: u16 = r.read_u16_be()?
+    let input_sample_rate: u32 = r.read_u32_be()?
+    let output_gain: i16 = r.read_i16_be()?
+    let channel_mapping_family: u8 = r.read_u8()?
+    DOpsBox {
+        version,
+        output_channel_count,
+        pre_skip,
+        input_sample_rate,
+        output_gain,
+        channel_mapping_family,
+    }
+}
+
+pub fn DOpsBox.encode(b: DOpsBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_DOPS)
+    out.push_byte(b.version)
+    out.push_byte(b.output_channel_count)
+    out.push_u16_be(b.pre_skip)
+    out.push_u32_be(b.input_sample_rate)
+    out.push_u16_be(b.output_gain.to_u16())
+    out.push_byte(b.channel_mapping_family)
+    finish_box(mut out, start)
+}
+
+/// Opus Audio Sample Entry (`Opus`).
+@derive(Copy, Eq, Show)
+pub struct OpusBox {
+    pub data_reference_index: u16
+    pub channelcount: u16
+    pub samplesize: u16
+    pub samplerate: FixedPointU16
+    pub dops: Option<DOpsBox>
+}
+
+pub fn OpusBox.decode(mut r: Reader) -> OpusBox fails { Mp4Error } {
+    r.skip(6u64)?
+    let data_reference_index: u16 = r.read_u16_be()?
+    r.skip(8u64)?
+    let channelcount: u16 = r.read_u16_be()?
+    let samplesize: u16 = r.read_u16_be()?
+    r.skip(4u64)?
+    let samplerate: FixedPointU16 = FixedPointU16.from_raw(r.read_u32_be()?)
+    let dops: Option<DOpsBox> = .None
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_DOPS {
+            let sub: Reader = r.child(hdr)?
+            dops = .Some(DOpsBox.decode(mut sub)?)
+            r.seek(hdr.end_offset())?
+            break
+        }
+        r.seek(hdr.end_offset())?
+    }
+    OpusBox {
+        data_reference_index,
+        channelcount,
+        samplesize,
+        samplerate,
+        dops,
+    }
+}
+
+pub fn OpusBox.encode(b: OpusBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_OPUS)
+    write_zeros(mut out, 6u64)
+    out.push_u16_be(b.data_reference_index)
+    write_zeros(mut out, 8u64)
+    out.push_u16_be(b.channelcount)
+    out.push_u16_be(b.samplesize)
+    out.push_u32_be(0u32)
+    out.push_u32_be(b.samplerate.raw)
+    if b.dops is .Some(d) {
+        d.encode(mut out)
+    }
+    finish_box(mut out, start)
+}
+
+/// 3GPP Timed Text Sample Entry (`tx3g`).
+@derive(Copy, Eq, Show)
+pub struct Tx3gBox {
+    pub data_reference_index: u16
+    pub display_flags: u32
+    pub horizontal_justification: i8
+    pub vertical_justification: i8
+    pub bg_color_rgba: RgbaColor
+    pub box_record: [i16; 4]
+    pub style_record: [u8; 12]
+}
+
+pub fn Tx3gBox.default() -> Tx3gBox {
+    Tx3gBox {
+        data_reference_index: 1u16,
+        display_flags: 0u32,
+        horizontal_justification: 1i8,
+        vertical_justification: -1i8,
+        bg_color_rgba: RgbaColor { red: 0u8, green: 0u8, blue: 0u8, alpha: 255u8 },
+        box_record: [0i16, 0i16, 0i16, 0i16],
+        style_record: [0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 16u8, 255u8, 255u8, 255u8, 255u8],
+    }
+}
+
+pub fn Tx3gBox.decode(mut r: Reader) -> Tx3gBox fails { Mp4Error } {
+    r.skip(6u64)?
+    let data_reference_index: u16 = r.read_u16_be()?
+    let display_flags: u32 = r.read_u32_be()?
+    let horizontal_justification: i8 = r.read_i8()?
+    let vertical_justification: i8 = r.read_i8()?
+    let bg_color_rgba: RgbaColor = RgbaColor {
+        red: r.read_u8()?,
+        green: r.read_u8()?,
+        blue: r.read_u8()?,
+        alpha: r.read_u8()?,
+    }
+    let box_record: [i16; 4] = [
+        r.read_i16_be()?,
+        r.read_i16_be()?,
+        r.read_i16_be()?,
+        r.read_i16_be()?,
+    ]
+    let style_record: [u8; 12] = [
+        r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?,
+        r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?,
+        r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?,
+    ]
+    Tx3gBox {
+        data_reference_index,
+        display_flags,
+        horizontal_justification,
+        vertical_justification,
+        bg_color_rgba,
+        box_record,
+        style_record,
+    }
+}
+
+pub fn Tx3gBox.encode(b: Tx3gBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_TX3G)
+    write_zeros(mut out, 6u64)
+    out.push_u16_be(b.data_reference_index)
+    out.push_u32_be(b.display_flags)
+    out.push_byte(b.horizontal_justification.to_u8())
+    out.push_byte(b.vertical_justification.to_u8())
+    out.push_byte(b.bg_color_rgba.red)
+    out.push_byte(b.bg_color_rgba.green)
+    out.push_byte(b.bg_color_rgba.blue)
+    out.push_byte(b.bg_color_rgba.alpha)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        out.push_u16_be(b.box_record[i].to_u16())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 12u64 {
+        out.push_byte(b.style_record[j])
+        j += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// StsdBox (Sample Description Box)
+// ---------------------------------------------------------------------------
+
+/// Sample Description Box (`stsd`).
+@derive(Eq)
+pub struct StsdBox {
+    pub version: u8
+    pub flags: u32
+    pub avc1: Option<Avc1Box>
+    pub hev1: Option<Hev1Box>
+    pub vp09: Option<Vp09Box>
+    pub av01: Option<Av01Box>
+    pub mp4a: Option<Mp4aBox>
+    pub opus: Option<OpusBox>
+    pub tx3g: Option<Tx3gBox>
+    pub unknown_codec: Option<FourCC>
+}
+
+pub fn StsdBox.default() -> StsdBox {
+    StsdBox {
+        version: 0u8,
+        flags: 0u32,
+        avc1: .None,
+        hev1: .None,
+        vp09: .None,
+        av01: .None,
+        mp4a: .None,
+        opus: .None,
+        tx3g: .None,
+        unknown_codec: .None,
+    }
+}
+
+pub fn StsdBox.decode(mut r: Reader) -> StsdBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let entry_count: u64 = r.read_u32_be()?.to_u64()
+    check_table_bounds(BOX_STSD, entry_count, HEADER_SIZE, r.remaining())?
+
+    let stsd: StsdBox = StsdBox {
+        version: fh.version,
+        flags: fh.flags,
+        avc1: .None,
+        hev1: .None,
+        vp09: .None,
+        av01: .None,
+        mp4a: .None,
+        opus: .None,
+        tx3g: .None,
+        unknown_codec: .None,
+    }
+
+    let i: u64 = 0u64
+    while i < entry_count && !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_AVC1 {
+            let sub: Reader = r.child(hdr)?
+            stsd.avc1 = .Some(Avc1Box.decode(mut sub)?)
+        } else if hdr.box_type == BOX_HEV1 || hdr.box_type == BOX_HVC1 {
+            let sub: Reader = r.child(hdr)?
+            stsd.hev1 = .Some(Hev1Box.decode(mut sub, hdr.box_type)?)
+        } else if hdr.box_type == BOX_VP09 {
+            let sub: Reader = r.child(hdr)?
+            stsd.vp09 = .Some(Vp09Box.decode(mut sub)?)
+        } else if hdr.box_type == BOX_AV01 {
+            let sub: Reader = r.child(hdr)?
+            stsd.av01 = .Some(Av01Box.decode(mut sub)?)
+        } else if hdr.box_type == BOX_MP4A {
+            let sub: Reader = r.child(hdr)?
+            stsd.mp4a = .Some(Mp4aBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_OPUS {
+            let sub: Reader = r.child(hdr)?
+            stsd.opus = .Some(OpusBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_TX3G {
+            let sub: Reader = r.child(hdr)?
+            stsd.tx3g = .Some(Tx3gBox.decode(mut sub)?)
+        } else if stsd.unknown_codec.is_none() {
+            stsd.unknown_codec = .Some(hdr.box_type)
+        }
+        r.seek(hdr.end_offset())?
+        i += 1u64
+    }
+
+    stsd
+}
+
+pub fn StsdBox.encode(b: StsdBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_STSD)
+    write_full_header(mut out, b.version, b.flags)
+    let count: u32 = 0u32
+    if b.avc1.is_some() { count += 1u32 }
+    if b.hev1.is_some() { count += 1u32 }
+    if b.vp09.is_some() { count += 1u32 }
+    if b.av01.is_some() { count += 1u32 }
+    if b.mp4a.is_some() { count += 1u32 }
+    if b.opus.is_some() { count += 1u32 }
+    if b.tx3g.is_some() { count += 1u32 }
+    out.push_u32_be(count)
+    if b.avc1 is .Some(v) { v.encode(mut out) }
+    if b.hev1 is .Some(v) { v.encode(mut out) }
+    if b.vp09 is .Some(v) { v.encode(mut out) }
+    if b.av01 is .Some(v) { v.encode(mut out) }
+    if b.mp4a is .Some(v) { v.encode(mut out) }
+    if b.opus is .Some(v) { v.encode(mut out) }
+    if b.tx3g is .Some(v) { v.encode(mut out) }
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// SttsBox, CttsBox, StscBox, StszBox, StcoBox, Co64Box, StssBox
+// ---------------------------------------------------------------------------
+
+/// Decoding Time-to-Sample entry (`stts`).
+@derive(Copy, Eq, Show)
+pub struct SttsEntry {
+    pub sample_count: u32
+    pub sample_delta: u32
+}
+
+/// Decoding Time-to-Sample Box (`stts`).
+@derive(Eq)
+pub struct SttsBox {
+    pub version: u8
+    pub flags: u32
+    pub entries: Vec<SttsEntry>
+}
+
+pub fn SttsBox.default() -> SttsBox {
+    SttsBox { version: 0u8, flags: 0u32, entries: [] }
+}
+
+pub fn SttsBox.decode(mut r: Reader) -> SttsBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let count: u64 = r.read_u32_be()?.to_u64()
+    check_table_bounds(BOX_STTS, count, 8u64, r.remaining())?
+    let entries: Vec<SttsEntry> = Vec.with_capacity<SttsEntry>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let sc: u32 = r.read_u32_be()?
+        let sd: u32 = r.read_u32_be()?
+        entries.push(SttsEntry { sample_count: sc, sample_delta: sd })
+        i += 1u64
+    }
+    SttsBox { version: fh.version, flags: fh.flags, entries }
+}
+
+pub fn SttsBox.encode(b: SttsBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_STTS)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.entries.len() {
+        out.push_u32_be(b.entries[i].sample_count)
+        out.push_u32_be(b.entries[i].sample_delta)
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// Composition Time-to-Sample entry (`ctts`, v0 unsigned / v1 signed).
+@derive(Copy, Eq, Show)
+pub struct CttsEntry {
+    pub sample_count: u32
+    pub sample_offset: i32
+}
+
+/// Composition Time-to-Sample Box (`ctts`).
+@derive(Eq)
+pub struct CttsBox {
+    pub version: u8
+    pub flags: u32
+    pub entries: Vec<CttsEntry>
+}
+
+pub fn CttsBox.decode(mut r: Reader) -> CttsBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    if fh.version > 1u8 {
+        fail .UnsupportedVersion { box_type: BOX_CTTS, version: fh.version }
+    }
+    let count: u64 = r.read_u32_be()?.to_u64()
+    check_table_bounds(BOX_CTTS, count, 8u64, r.remaining())?
+    let entries: Vec<CttsEntry> = Vec.with_capacity<CttsEntry>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let sc: u32 = r.read_u32_be()?
+        let off: i32 = r.read_i32_be()?
+        entries.push(CttsEntry { sample_count: sc, sample_offset: off })
+        i += 1u64
+    }
+    CttsBox { version: fh.version, flags: fh.flags, entries }
+}
+
+pub fn CttsBox.encode(b: CttsBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_CTTS)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.entries.len() {
+        out.push_u32_be(b.entries[i].sample_count)
+        out.push_u32_be(b.entries[i].sample_offset.to_u32())
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// Sample-to-Chunk entry (`stsc`) with precomputed 1-based `first_sample`.
+@derive(Copy, Eq, Show)
+pub struct StscEntry {
+    pub first_chunk: u32
+    pub samples_per_chunk: u32
+    pub sample_description_index: u32
+    pub first_sample: u32
+}
+
+/// Sample-to-Chunk Box (`stsc`).
+@derive(Eq)
+pub struct StscBox {
+    pub version: u8
+    pub flags: u32
+    pub entries: Vec<StscEntry>
+}
+
+pub fn StscBox.default() -> StscBox {
+    StscBox { version: 0u8, flags: 0u32, entries: [] }
+}
+
+pub fn StscBox.decode(mut r: Reader) -> StscBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let count: u64 = r.read_u32_be()?.to_u64()
+    check_table_bounds(BOX_STSC, count, 12u64, r.remaining())?
+    let entries: Vec<StscEntry> = Vec.with_capacity<StscEntry>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let fc: u32 = r.read_u32_be()?
+        let spc: u32 = r.read_u32_be()?
+        let sdi: u32 = r.read_u32_be()?
+        entries.push(StscEntry {
+            first_chunk: fc,
+            samples_per_chunk: spc,
+            sample_description_index: sdi,
+            first_sample: 0u32,
+        })
+        i += 1u64
+    }
+
+    // Compute 1-based `first_sample` for every run with overflow validation.
+    let sample_id: u32 = 1u32
+    let j: u64 = 0u64
+    while j < count {
+        let fc: u32 = entries[j].first_chunk
+        let spc: u32 = entries[j].samples_per_chunk
+        entries[j].first_sample = sample_id
+        if j + 1u64 < count {
+            let next_fc: u32 = entries[j + 1u64].first_chunk
+            if next_fc < fc {
+                fail .InvalidData { offset: r.pos(), reason: .StscSampleOverflow }
+            }
+            let diff: u64 = (next_fc - fc).to_u64()
+            let next_sid: u64 = sample_id.to_u64() + diff * spc.to_u64()
+            if next_sid > 0xFFFF_FFFFu64 {
+                fail .InvalidData { offset: r.pos(), reason: .StscSampleOverflow }
+            }
+            sample_id = next_sid.to_u32()
+        }
+        j += 1u64
+    }
+
+    StscBox { version: fh.version, flags: fh.flags, entries }
+}
+
+pub fn StscBox.encode(b: StscBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_STSC)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.entries.len() {
+        out.push_u32_be(b.entries[i].first_chunk)
+        out.push_u32_be(b.entries[i].samples_per_chunk)
+        out.push_u32_be(b.entries[i].sample_description_index)
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// Sample Size Box (`stsz`).
+@derive(Eq)
+pub struct StszBox {
+    pub version: u8
+    pub flags: u32
+    /// Non-zero uniform size for all samples, or `0` if `sample_sizes` stores per-sample sizes.
+    pub sample_size: u32
+    pub sample_count: u32
+    pub sample_sizes: Vec<u32>
+}
+
+pub fn StszBox.default() -> StszBox {
+    StszBox {
+        version: 0u8,
+        flags: 0u32,
+        sample_size: 0u32,
+        sample_count: 0u32,
+        sample_sizes: [],
+    }
+}
+
+pub fn StszBox.decode(mut r: Reader) -> StszBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let sample_size: u32 = r.read_u32_be()?
+    let sample_count: u32 = r.read_u32_be()?
+    let sample_sizes: Vec<u32> = []
+    if sample_size == 0u32 {
+        let count: u64 = sample_count.to_u64()
+        check_table_bounds(BOX_STSZ, count, 4u64, r.remaining())?
+        sample_sizes = Vec.with_capacity<u32>(count)
+        let i: u64 = 0u64
+        while i < count {
+            sample_sizes.push(r.read_u32_be()?)
+            i += 1u64
+        }
+    }
+    StszBox {
+        version: fh.version,
+        flags: fh.flags,
+        sample_size,
+        sample_count,
+        sample_sizes,
+    }
+}
+
+pub fn StszBox.encode(b: StszBox, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    if b.sample_size == 0u32 && b.sample_count.to_u64() != b.sample_sizes.len() {
+        fail .InvalidData { offset: out.len(), reason: .SampleCountMismatch }
+    }
+    let start: u64 = begin_box(mut out, BOX_STSZ)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.sample_size)
+    out.push_u32_be(b.sample_count)
+    if b.sample_size == 0u32 {
+        let i: u64 = 0u64
+        while i < b.sample_sizes.len() {
+            out.push_u32_be(b.sample_sizes[i])
+            i += 1u64
+        }
+    }
+    finish_box(mut out, start)
+}
+
+/// 32-bit Chunk Offset Box (`stco`).
+@derive(Eq)
+pub struct StcoBox {
+    pub version: u8
+    pub flags: u32
+    pub entries: Vec<u32>
+}
+
+pub fn StcoBox.default() -> StcoBox {
+    StcoBox { version: 0u8, flags: 0u32, entries: [] }
+}
+
+pub fn StcoBox.decode(mut r: Reader) -> StcoBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let count: u64 = r.read_u32_be()?.to_u64()
+    check_table_bounds(BOX_STCO, count, 4u64, r.remaining())?
+    let entries: Vec<u32> = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        entries.push(r.read_u32_be()?)
+        i += 1u64
+    }
+    StcoBox { version: fh.version, flags: fh.flags, entries }
+}
+
+pub fn StcoBox.encode(b: StcoBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_STCO)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.entries.len() {
+        out.push_u32_be(b.entries[i])
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// 64-bit Chunk Offset Box (`co64`).
+@derive(Eq)
+pub struct Co64Box {
+    pub version: u8
+    pub flags: u32
+    pub entries: Vec<u64>
+}
+
+pub fn Co64Box.default() -> Co64Box {
+    Co64Box { version: 0u8, flags: 0u32, entries: [] }
+}
+
+pub fn Co64Box.decode(mut r: Reader) -> Co64Box fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let count: u64 = r.read_u32_be()?.to_u64()
+    check_table_bounds(BOX_CO64, count, 8u64, r.remaining())?
+    let entries: Vec<u64> = Vec.with_capacity<u64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        entries.push(r.read_u64_be()?)
+        i += 1u64
+    }
+    Co64Box { version: fh.version, flags: fh.flags, entries }
+}
+
+pub fn Co64Box.encode(b: Co64Box, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_CO64)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.entries.len() {
+        out.push_u64_be(b.entries[i])
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// Sync Sample Box (`stss` — 1-based keyframe sample numbers).
+@derive(Eq)
+pub struct StssBox {
+    pub version: u8
+    pub flags: u32
+    pub entries: Vec<u32>
+}
+
+pub fn StssBox.default() -> StssBox {
+    StssBox { version: 0u8, flags: 0u32, entries: [] }
+}
+
+pub fn StssBox.decode(mut r: Reader) -> StssBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let count: u64 = r.read_u32_be()?.to_u64()
+    check_table_bounds(BOX_STSS, count, 4u64, r.remaining())?
+    let entries: Vec<u32> = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        entries.push(r.read_u32_be()?)
+        i += 1u64
+    }
+    StssBox { version: fh.version, flags: fh.flags, entries }
+}
+
+pub fn StssBox.encode(b: StssBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_STSS)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < b.entries.len() {
+        out.push_u32_be(b.entries[i])
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// StblBox (Sample Table Container Box)
+// ---------------------------------------------------------------------------
+
+/// Sample Table Box (`stbl`).
+@derive(Eq)
+pub struct StblBox {
+    pub stsd: StsdBox
+    pub stts: SttsBox
+    pub ctts: Option<CttsBox>
+    pub stss: Option<StssBox>
+    pub stsc: StscBox
+    pub stsz: StszBox
+    pub stco: Option<StcoBox>
+    pub co64: Option<Co64Box>
+}
+
+pub fn StblBox.default() -> StblBox {
+    StblBox {
+        stsd: StsdBox.default(),
+        stts: SttsBox.default(),
+        ctts: .None,
+        stss: .None,
+        stsc: StscBox.default(),
+        stsz: StszBox.default(),
+        stco: .Some(StcoBox.default()),
+        co64: .None,
+    }
+}
+
+pub fn StblBox.decode(mut r: Reader) -> StblBox fails { Mp4Error } {
+    let stsd: Option<StsdBox> = .None
+    let stts: Option<SttsBox> = .None
+    let ctts: Option<CttsBox> = .None
+    let stss: Option<StssBox> = .None
+    let stsc: Option<StscBox> = .None
+    let stsz: Option<StszBox> = .None
+    let stco: Option<StcoBox> = .None
+    let co64: Option<Co64Box> = .None
+
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_STSD {
+            let sub: Reader = r.child(hdr)?
+            stsd = .Some(StsdBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_STTS {
+            let sub: Reader = r.child(hdr)?
+            stts = .Some(SttsBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_CTTS {
+            let sub: Reader = r.child(hdr)?
+            ctts = .Some(CttsBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_STSS {
+            let sub: Reader = r.child(hdr)?
+            stss = .Some(StssBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_STSC {
+            let sub: Reader = r.child(hdr)?
+            stsc = .Some(StscBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_STSZ {
+            let sub: Reader = r.child(hdr)?
+            stsz = .Some(StszBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_STCO {
+            let sub: Reader = r.child(hdr)?
+            stco = .Some(StcoBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_CO64 {
+            let sub: Reader = r.child(hdr)?
+            co64 = .Some(Co64Box.decode(mut sub)?)
+        }
+        r.seek(hdr.end_offset())?
+    }
+
+    let .Some(found_stsd) = stsd else { fail .BoxNotFound { box_type: BOX_STSD } }
+    let .Some(found_stts) = stts else { fail .BoxNotFound { box_type: BOX_STTS } }
+    let .Some(found_stsc) = stsc else { fail .BoxNotFound { box_type: BOX_STSC } }
+    let .Some(found_stsz) = stsz else { fail .BoxNotFound { box_type: BOX_STSZ } }
+    if stco.is_none() && co64.is_none() {
+        fail .BoxNotFound { box_type: BOX_STCO }
+    }
+
+    StblBox {
+        stsd: found_stsd,
+        stts: found_stts,
+        ctts,
+        stss,
+        stsc: found_stsc,
+        stsz: found_stsz,
+        stco,
+        co64,
+    }
+}
+
+pub fn StblBox.encode(b: StblBox, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    let start: u64 = begin_box(mut out, BOX_STBL)
+    b.stsd.encode(mut out)
+    b.stts.encode(mut out)
+    if b.ctts is .Some(v) { v.encode(mut out) }
+    if b.stss is .Some(v) { v.encode(mut out) }
+    b.stsc.encode(mut out)
+    b.stsz.encode(mut out)?
+    if b.stco is .Some(v) { v.encode(mut out) }
+    if b.co64 is .Some(v) { v.encode(mut out) }
+    finish_box(mut out, start)
+}

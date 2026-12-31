@@ -1,0 +1,218 @@
+/// Unit tests and zero-allocation budget proofs for `types.blood` and `box_header.blood`.
+namespace mp4_isobmff
+
+priv fn bh_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "fourcc_display_and_parsing" {
+    assert BOX_FTYP.to_str() == "ftyp"
+    assert BOX_MOOV.to_str() == "moov"
+    assert TAG_NAM.to_str() == "©nam"
+    assert TAG_ART.to_str() == "©ART"
+    assert TAG_ALB.to_str() == "©alb"
+    assert TAG_DAY.to_str() == "©day"
+    assert TAG_TRKN.to_str() == "trkn"
+    assert FourCC.from_str("isom")? == BRAND_ISOM
+    assert FourCC.from_bytes(0x00u8, 0x7Fu8, 0xFFu8, 0x41u8).to_str() == "\\x00\\x7f\\xffA"
+    assert "$BOX_FTYP" == "ftyp"
+
+    let bad: bool = (FourCC.from_str("abc")? == BOX_FTYP) catch {
+        Mp4Error.InvalidData { reason: .InvalidFourCC, .. } => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "fixed_point_matrix_language_and_timestamp" {
+    let fp16: FixedPointU16 = FixedPointU16.new(1920u16)
+    assert fp16.value() == 1920u16
+    assert fp16.frac() == 0u16
+    assert fp16.raw_value() == (1920u32 << 16u32)
+
+    let fp8: FixedPointU8 = FixedPointU8.from_raw(0x0180u16)
+    assert fp8.value() == 1u8
+    assert fp8.frac() == 0x80u8
+
+    let fpi: FixedPointI8 = FixedPointI8.new(-2i8)
+    assert fpi.value() == -2i8
+
+    let m: Matrix3x3 = Matrix3x3.identity()
+    assert m.a == 0x0001_0000i32
+    assert m.d == 0x0001_0000i32
+    assert m.w == 0x4000_0000i32
+
+    let und: Iso639Lang = Iso639Lang.from_str("und")?
+    assert und == Iso639Lang.und()
+    assert und.to_str() == "und"
+    let eng: Iso639Lang = Iso639Lang.from_str("eng")?
+    assert eng.to_str() == "eng"
+    let por: Iso639Lang = Iso639Lang.from_str("por")?
+    assert "$por" == "por"
+
+    let bad_lang: bool = (Iso639Lang.from_str("EN")? == und) catch {
+        Mp4Error.InvalidData { reason: .InvalidLanguage, .. } => true,
+        _ => ?,
+    }
+    assert bad_lang
+
+    assert creation_time_unix(2_082_844_800u64 + 1_700_000_000u64) == 1_700_000_000u64
+    assert creation_time_unix(100u64) == 100u64
+}
+
+test "box_header_standard_largesize_eof_and_uuid" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // 1. Standard 8-byte box ("free", 12 bytes total -> 4-byte payload)
+    buf.push_u32_be(12u32)
+    buf.push_u32_be(BOX_FREE.raw)
+    buf.push_bytes([1u8, 2u8, 3u8, 4u8])
+
+    // 2. 64-bit largesize box ("skip", size32=1, largesize=20 -> 4-byte payload)
+    buf.push_u32_be(1u32)
+    buf.push_u32_be(BOX_SKIP.raw)
+    buf.push_u64_be(20u64)
+    buf.push_bytes([5u8, 6u8, 7u8, 8u8])
+
+    // 3. UUID box (8B header + 16B usertype + 3B payload = 27 bytes)
+    buf.push_u32_be(27u32)
+    buf.push_u32_be(BOX_UUID.raw)
+    let uuid_bytes: [u8; 16] = [
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xA0u8, 0xB0u8, 0xC0u8, 0xD0u8, 0xE0u8, 0xF0u8, 0xFFu8,
+    ]
+    buf.push_bytes(uuid_bytes)
+    buf.push_bytes([0xAAu8, 0xBBu8, 0xCCu8])
+
+    // 4. EOF-sized box (size32=0 -> extends to end of buffer, 5-byte payload)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(BOX_MDAT.raw)
+    buf.push_bytes([9u8, 8u8, 7u8, 6u8, 5u8])
+
+    let it: BoxIter = BoxIter.new(buf.view_of())
+
+    let .Some(h1) = it.next()? else { assert false }
+    assert h1.box_type == BOX_FREE
+    assert h1.header_size == 8u64
+    assert h1.total_size == 12u64
+    assert !h1.is_large && !h1.is_eof_sized && !h1.is_uuid
+    assert bh_bytes_eq(it.payload(h1), [1u8, 2u8, 3u8, 4u8])
+
+    let .Some(h2) = it.next()? else { assert false }
+    assert h2.box_type == BOX_SKIP
+    assert h2.header_size == 16u64
+    assert h2.total_size == 20u64
+    assert h2.is_large && !h2.is_eof_sized
+    assert bh_bytes_eq(it.payload(h2), [5u8, 6u8, 7u8, 8u8])
+
+    let .Some(h3) = it.next()? else { assert false }
+    assert h3.box_type == BOX_UUID
+    assert h3.header_size == 24u64
+    assert h3.total_size == 27u64
+    assert h3.is_uuid
+    assert h3.usertype[0u64] == 0x10u8 && h3.usertype[15u64] == 0xFFu8
+    assert bh_bytes_eq(it.payload(h3), [0xAAu8, 0xBBu8, 0xCCu8])
+
+    let .Some(h4) = it.next()? else { assert false }
+    assert h4.box_type == BOX_MDAT
+    assert h4.header_size == 8u64
+    assert h4.total_size == 13u64
+    assert h4.is_eof_sized
+    assert bh_bytes_eq(it.payload(h4), [9u8, 8u8, 7u8, 6u8, 5u8])
+
+    assert it.next()?.is_none()
+}
+
+test "box_header_rejects_malformed_sizes" {
+    // size32 = 4 (< 8)
+    let r1: Reader = Reader.new([0u8, 0u8, 0u8, 4u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8])
+    let err1: bool = (r1.read_box_header()?.total_size == 0u64) catch {
+        Mp4Error.InvalidBoxSize { size: 4u64, .. } => true,
+        _ => ?,
+    }
+    assert err1
+
+    // largesize = 8 (< 16)
+    let r2: Reader = Reader.new([
+        0u8, 0u8, 0u8, 1u8, 0x66u8, 0x72u8, 0x65u8, 0x65u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8,
+    ])
+    let err2: bool = (r2.read_box_header()?.total_size == 0u64) catch {
+        Mp4Error.InvalidBoxSize { size: 8u64, .. } => true,
+        _ => ?,
+    }
+    assert err2
+
+    // largesize = 15 (< 16)
+    let r3: Reader = Reader.new([
+        0u8, 0u8, 0u8, 1u8, 0x66u8, 0x72u8, 0x65u8, 0x65u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 15u8,
+    ])
+    let err3: bool = (r3.read_box_header()?.total_size == 0u64) catch {
+        Mp4Error.InvalidBoxSize { size: 15u64, .. } => true,
+        _ => ?,
+    }
+    assert err3
+
+    // BoxExceedsParent
+    let r4: Reader = Reader.new([0u8, 0u8, 0u8, 99u8, 0x66u8, 0x72u8, 0x65u8, 0x65u8])
+    let err4: bool = (r4.read_box_header()?.total_size == 0u64) catch {
+        Mp4Error.BoxExceedsParent { size: 99u64, remaining: 8u64, .. } => true,
+        _ => ?,
+    }
+    assert err4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_box_walk(data: [u8]) -> u64 fails { Mp4Error } {
+    let it: BoxIter = BoxIter.new(data)
+    let total_payload: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        let .Some(hdr) = it.next()? else { break }
+        let p: [u8] = it.payload(hdr)
+        total_payload += p.len()
+        if hdr.box_type == BOX_MOOV {
+            let inner: BoxIter = BoxIter.children(data, hdr)
+            loop {
+                let .Some(ch) = inner.next()? else { break }
+                total_payload += ch.payload_size
+                count += 1u64
+            }
+        }
+        count += 1u64
+    }
+    total_payload + count * 1000u64
+}
+
+test "box_iter_zero_heap_allocs_budget" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // ftyp (16 bytes)
+    let s1: u64 = begin_box(mut buf, BOX_FTYP)
+    buf.push_u32_be(BRAND_ISOM.raw)
+    buf.push_u32_be(512u32)
+    finish_box(mut buf, s1)
+    // moov containing two free children
+    let s2: u64 = begin_box(mut buf, BOX_MOOV)
+    let c1: u64 = begin_box(mut buf, BOX_FREE)
+    buf.push_bytes([1u8, 2u8, 3u8])
+    finish_box(mut buf, c1)
+    let c2: u64 = begin_box(mut buf, BOX_SKIP)
+    buf.push_bytes([4u8, 5u8])
+    finish_box(mut buf, c2)
+    finish_box(mut buf, s2)
+    // mdat (EOF-sized, 6 bytes payload)
+    buf.push_u32_be(0u32)
+    buf.push_u32_be(BOX_MDAT.raw)
+    buf.push_bytes([10u8, 20u8, 30u8, 40u8, 50u8, 60u8])
+
+    // 3 top-level + 2 nested = 5 boxes; payload sum = 8 (ftyp) + 21 (moov) + 3 + 2 + 6 (mdat) = 40
+    let res: u64 = zero_alloc_box_walk(buf.view_of())?
+    assert res == 5040u64
+}

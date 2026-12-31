@@ -1,0 +1,664 @@
+/// Unit & encode/decode round-trip tests for Movie, Track, Codec, Sample Table,
+/// Fragment (fMP4/CMAF), and Metadata (`udta`/`meta`/`ilst`) boxes.
+namespace mp4_isobmff
+
+priv fn open_single_box(buf: [u8], expected: FourCC) -> Reader fails { Mp4Error } {
+    let r: Reader = Reader.new(buf)
+    let hdr: BoxHeader = r.read_box_header()?
+    assert hdr.box_type == expected
+    assert hdr.total_size == buf.len()
+    r.child(hdr)?
+}
+
+test "ftyp_roundtrip_and_unaligned_rejection" {
+    let src: FtypBox = FtypBox {
+        major_brand: BRAND_ISOM,
+        minor_version: 512u32,
+        compatible_brands: [BRAND_ISOM, BRAND_ISO2, BRAND_AVC1, BRAND_MP41],
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.encode(mut out)
+    let sub: Reader = open_single_box(out.view_of(), BOX_FTYP)?
+    let dst: FtypBox = FtypBox.decode(mut sub)?
+    assert dst == src
+
+    // Unaligned ftyp payload (10 bytes, not multiple of 4) must fail.
+    let bad_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_buf.push_u32_be(18u32)
+    bad_buf.push_u32_be(BOX_FTYP.raw)
+    write_zeros(mut bad_buf, 10u64)
+    let bad_sub: Reader = open_single_box(bad_buf.view_of(), BOX_FTYP)?
+    let rejected: bool = (FtypBox.decode(mut bad_sub)?.minor_version == 0u32) catch {
+        Mp4Error.InvalidData { reason: .FtypUnaligned, .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "mvhd_v0_and_v1_roundtrip" {
+    let v0: MvhdBox = MvhdBox {
+        version: 0u8,
+        flags: 0u32,
+        creation_time: 100u64,
+        modification_time: 200u64,
+        timescale: 1000u32,
+        duration: 634_634u64,
+        rate: FixedPointU16.new(1u16),
+        volume: FixedPointU8.new(1u8),
+        matrix: Matrix3x3.identity(),
+        next_track_id: 3u32,
+    }
+    let b0: std.bytes.Bytes = std.bytes.Bytes.new()
+    v0.encode(mut b0)?
+    let s0: Reader = open_single_box(b0.view_of(), BOX_MVHD)?
+    assert MvhdBox.decode(mut s0)? == v0
+
+    let v1: MvhdBox = MvhdBox {
+        version: 1u8,
+        flags: 0u32,
+        creation_time: 0x1_0000_0001u64,
+        modification_time: 0x1_0000_0002u64,
+        timescale: 90_000u32,
+        duration: 0x2_0000_1234u64,
+        rate: FixedPointU16.new(1u16),
+        volume: FixedPointU8.new(1u8),
+        matrix: Matrix3x3.identity(),
+        next_track_id: 5u32,
+    }
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    v1.encode(mut b1)?
+    let s1: Reader = open_single_box(b1.view_of(), BOX_MVHD)?
+    assert MvhdBox.decode(mut s1)? == v1
+}
+
+test "tkhd_v0_v1_and_edts_elst_roundtrip" {
+    let tk0: TkhdBox = TkhdBox {
+        version: 0u8,
+        flags: TRACK_FLAG_ENABLED | TRACK_FLAG_IN_MOVIE,
+        creation_time: 10u64,
+        modification_time: 20u64,
+        track_id: 1u32,
+        duration: 5000u64,
+        layer: 0u16,
+        alternate_group: 1u16,
+        volume: FixedPointU8.new(1u8),
+        matrix: Matrix3x3.identity(),
+        width: FixedPointU16.new(1920u16),
+        height: FixedPointU16.new(1080u16),
+    }
+    let b0: std.bytes.Bytes = std.bytes.Bytes.new()
+    tk0.encode(mut b0)?
+    let s0: Reader = open_single_box(b0.view_of(), BOX_TKHD)?
+    assert TkhdBox.decode(mut s0)? == tk0
+
+    let tk1: TkhdBox = TkhdBox { version: 1u8, duration: 0x1_0000_5555u64, ..tk0 }
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    tk1.encode(mut b1)?
+    let s1: Reader = open_single_box(b1.view_of(), BOX_TKHD)?
+    assert TkhdBox.decode(mut s1)? == tk1
+
+    let edts0: EdtsBox = EdtsBox {
+        elst: .Some(ElstBox {
+            version: 0u8,
+            flags: 0u32,
+            entries: [
+                ElstEntry { segment_duration: 100u64, media_time: -1i64, media_rate_integer: 1i16, media_rate_fraction: 0i16 },
+                ElstEntry { segment_duration: 4900u64, media_time: 1024i64, media_rate_integer: 1i16, media_rate_fraction: 0i16 },
+            ],
+        }),
+    }
+    let be0: std.bytes.Bytes = std.bytes.Bytes.new()
+    edts0.encode(mut be0)?
+    let se0: Reader = open_single_box(be0.view_of(), BOX_EDTS)?
+    assert EdtsBox.decode(mut se0)? == edts0
+
+    let edts1: EdtsBox = EdtsBox {
+        elst: .Some(ElstBox {
+            version: 1u8,
+            flags: 0u32,
+            entries: [
+                ElstEntry { segment_duration: 0x1_0000_0000u64, media_time: -1i64, media_rate_integer: 1i16, media_rate_fraction: 0i16 },
+            ],
+        }),
+    }
+    let be1: std.bytes.Bytes = std.bytes.Bytes.new()
+    edts1.encode(mut be1)?
+    let se1: Reader = open_single_box(be1.view_of(), BOX_EDTS)?
+    assert EdtsBox.decode(mut se1)? == edts1
+}
+
+test "mdhd_hdlr_vmhd_smhd_dinf_roundtrip" {
+    let mdhd: MdhdBox = MdhdBox {
+        version: 1u8,
+        flags: 0u32,
+        creation_time: 0x1_0000_0010u64,
+        modification_time: 0x1_0000_0020u64,
+        timescale: 48_000u32,
+        duration: 30_439_936u64,
+        language: Iso639Lang.from_str("por")?,
+    }
+    let bm: std.bytes.Bytes = std.bytes.Bytes.new()
+    mdhd.encode(mut bm)?
+    let sm: Reader = open_single_box(bm.view_of(), BOX_MDHD)?
+    assert MdhdBox.decode(mut sm)? == mdhd
+
+    let hdlr: HdlrBox = HdlrBox {
+        version: 0u8,
+        flags: 0u32,
+        handler_type: HANDLER_VIDE,
+        name: "VideoHandler",
+    }
+    let bh: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdlr.encode(mut bh)
+    let sh: Reader = open_single_box(bh.view_of(), BOX_HDLR)?
+    assert HdlrBox.decode(mut sh)? == hdlr
+
+    let vmhd: VmhdBox = VmhdBox {
+        version: 0u8,
+        flags: 1u32,
+        graphics_mode: 0u16,
+        op_color: RgbColor { red: 10u16, green: 20u16, blue: 30u16 },
+    }
+    let bv: std.bytes.Bytes = std.bytes.Bytes.new()
+    vmhd.encode(mut bv)
+    let sv: Reader = open_single_box(bv.view_of(), BOX_VMHD)?
+    assert VmhdBox.decode(mut sv)? == vmhd
+
+    let smhd: SmhdBox = SmhdBox {
+        version: 0u8,
+        flags: 0u32,
+        balance: FixedPointI8.from_raw(-128i16),
+    }
+    let bs: std.bytes.Bytes = std.bytes.Bytes.new()
+    smhd.encode(mut bs)
+    let ss: Reader = open_single_box(bs.view_of(), BOX_SMHD)?
+    assert SmhdBox.decode(mut ss)? == smhd
+
+    let dinf: DinfBox = DinfBox {
+        dref: DrefBox {
+            version: 0u8,
+            flags: 0u32,
+            url: .Some(UrlBox { version: 0u8, flags: 0u32, location: "urn:local" }),
+        },
+    }
+    let bd: std.bytes.Bytes = std.bytes.Bytes.new()
+    dinf.encode(mut bd)
+    let sd: Reader = open_single_box(bd.view_of(), BOX_DINF)?
+    assert DinfBox.decode(mut sd)? == dinf
+}
+
+test "avc1_avcc_hev1_hvc1_vp09_av01_roundtrip" {
+    let sps: Vec<u8> = [
+        0x67u8, 0x64u8, 0x00u8, 0x0Du8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8,
+        0xFAu8, 0x10u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x10u8, 0x00u8,
+    ]
+    let pps: Vec<u8> = [0x68u8, 0xEBu8, 0xE3u8, 0xCBu8, 0x22u8, 0xC0u8]
+    let avc1: Avc1Box = Avc1Box {
+        data_reference_index: 1u16,
+        width: 1280u16,
+        height: 720u16,
+        horizresolution: FixedPointU16.new(0x48u16),
+        vertresolution: FixedPointU16.new(0x48u16),
+        frame_count: 1u16,
+        depth: 24u16,
+        avcc: AvcCBox.from_sps_pps(sps.view_of(), pps.view_of()),
+    }
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    avc1.encode(mut b1)
+    let s1: Reader = open_single_box(b1.view_of(), BOX_AVC1)?
+    let d1: Avc1Box = Avc1Box.decode(mut s1)?
+    assert d1 == avc1
+    assert AvcProfile.from_indication(d1.avcc.avc_profile_indication, d1.avcc.profile_compatibility) == .High
+
+    // HEVC (`hvc1` with `hvcC` NAL arrays and 48-bit constraints)
+    let hvc1: Hev1Box = Hev1Box {
+        codec_tag: BOX_HVC1,
+        data_reference_index: 1u16,
+        width: 3840u16,
+        height: 2160u16,
+        horizresolution: FixedPointU16.new(0x48u16),
+        vertresolution: FixedPointU16.new(0x48u16),
+        frame_count: 1u16,
+        depth: 24u16,
+        hvcc: HvcCBox {
+            configuration_version: 1u8,
+            general_profile_space: 0u8,
+            general_tier_flag: true,
+            general_profile_idc: 2u8,
+            general_profile_compatibility_flags: 0x2000_0000u32,
+            general_constraint_indicator_flag: 0xB000_0000_0000u64,
+            general_level_idc: 153u8,
+            min_spatial_segmentation_idc: 0u16,
+            parallelism_type: 0u8,
+            chroma_format_idc: 1u8,
+            bit_depth_luma_minus8: 2u8,
+            bit_depth_chroma_minus8: 2u8,
+            avg_frame_rate: 0u16,
+            constant_frame_rate: 0u8,
+            num_temporal_layers: 1u8,
+            temporal_id_nested: true,
+            length_size_minus_one: 3u8,
+            arrays: [
+                HvcCArray { completeness: true, nal_unit_type: 32u8, nalus: [[0x40u8, 0x01u8, 0x0Cu8]] },
+                HvcCArray { completeness: true, nal_unit_type: 33u8, nalus: [[0x42u8, 0x01u8, 0x01u8, 0x02u8]] },
+            ],
+        },
+    }
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    hvc1.encode(mut b2)
+    let s2: Reader = open_single_box(b2.view_of(), BOX_HVC1)?
+    assert Hev1Box.decode(mut s2, BOX_HVC1)? == hvc1
+
+    // VP9 (`vp09` + `vpcC`)
+    let vp09: Vp09Box = Vp09Box {
+        data_reference_index: 1u16,
+        width: 1920u16,
+        height: 1080u16,
+        horizresolution: FixedPointU16.new(0x48u16),
+        vertresolution: FixedPointU16.new(0x48u16),
+        frame_count: 1u16,
+        depth: 24u16,
+        vpcc: VpccBox {
+            version: 1u8,
+            flags: 0u32,
+            profile: 0u8,
+            level: 0x1Fu8,
+            bit_depth: 8u8,
+            chroma_subsampling: 1u8,
+            video_full_range_flag: false,
+            color_primaries: 1u8,
+            transfer_characteristics: 1u8,
+            matrix_coefficients: 1u8,
+            codec_initialization_data_size: 0u16,
+        },
+    }
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    vp09.encode(mut b3)
+    let s3: Reader = open_single_box(b3.view_of(), BOX_VP09)?
+    assert Vp09Box.decode(mut s3)? == vp09
+
+    // AV1 (`av01` + `av1C`)
+    let av01: Av01Box = Av01Box {
+        data_reference_index: 1u16,
+        width: 1920u16,
+        height: 1080u16,
+        horizresolution: FixedPointU16.new(0x48u16),
+        vertresolution: FixedPointU16.new(0x48u16),
+        frame_count: 1u16,
+        depth: 24u16,
+        av1c: Av1CBox {
+            version: 1u8,
+            seq_profile: 0u8,
+            seq_level_idx_0: 8u8,
+            seq_tier_0: false,
+            high_bitdepth: false,
+            twelve_bit: false,
+            monochrome: false,
+            chroma_subsampling_x: true,
+            chroma_subsampling_y: true,
+            chroma_sample_position: 0u8,
+            config_obus: [0x0Au8, 0x0Bu8, 0x00u8],
+        },
+    }
+    let b4: std.bytes.Bytes = std.bytes.Bytes.new()
+    av01.encode(mut b4)
+    let s4: Reader = open_single_box(b4.view_of(), BOX_AV01)?
+    assert Av01Box.decode(mut s4)? == av01
+}
+
+test "mp4a_esds_opus_and_tx3g_roundtrip" {
+    let mp4a: Mp4aBox = Mp4aBox {
+        data_reference_index: 1u16,
+        channelcount: 2u16,
+        samplesize: 16u16,
+        samplerate: FixedPointU16.new(48000u16),
+        esds: .Some(EsdsBox {
+            version: 0u8,
+            flags: 0u32,
+            es_desc: ESDescriptor {
+                es_id: 2u16,
+                dec_config: DecoderConfigDescriptor {
+                    object_type_indication: 0x40u8,
+                    stream_type: 0x05u8,
+                    up_stream: 0u8,
+                    buffer_size_db: 1536u32,
+                    max_bitrate: 192_000u32,
+                    avg_bitrate: 128_000u32,
+                    dec_specific: DecoderSpecificDescriptor {
+                        profile: 2u8,
+                        freq_index: 3u8,
+                        chan_conf: 2u8,
+                        explicit_sample_rate: 0u32,
+                    },
+                },
+                sl_config: SLConfigDescriptor { predefined: 2u8 },
+            },
+        }),
+    }
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    mp4a.encode(mut b1)
+    let s1: Reader = open_single_box(b1.view_of(), BOX_MP4A)?
+    let d1: Mp4aBox = Mp4aBox.decode(mut s1)?
+    assert d1 == mp4a
+    if d1.esds is .Some(es) {
+        assert AudioObjectType.from_u8(es.es_desc.dec_config.dec_specific.profile) == .AacLowComplexity
+        assert sample_freq_hz(es.es_desc.dec_config.dec_specific.freq_index) == 48_000u32
+    } else {
+        assert false
+    }
+
+    // Extended AOT (profile=36 ALS, freq_index=15 explicit 44100 Hz, chan_conf=2) inside raw `esds`
+    let ext_esds: std.bytes.Bytes = std.bytes.Bytes.new()
+    let es_start: u64 = begin_box(mut ext_esds, BOX_ESDS)
+    write_full_header(mut ext_esds, 0u8, 0u32)
+    ext_esds.push_byte(0x03u8)
+    ext_esds.push_byte(29u8) // ES_Descriptor len
+    ext_esds.push_u16_be(1u16)
+    ext_esds.push_byte(0u8)
+    ext_esds.push_byte(0x04u8)
+    ext_esds.push_byte(21u8) // DecoderConfig len (13 + 2 + 6)
+    ext_esds.push_byte(0x40u8)
+    ext_esds.push_byte(0x15u8)
+    ext_esds.push_u24_be(0u32)
+    ext_esds.push_u32_be(839_250u32)
+    ext_esds.push_u32_be(839_250u32)
+    ext_esds.push_byte(0x05u8)
+    ext_esds.push_byte(6u8) // AudioSpecificConfig: 5b(31) + 6b(4) + 4b(15) + 24b(44100) + 4b(2) = 43b
+    // bits: 11111_000 | 100_1111_0 | 00000000 | 10101100 | 01000100 | 00100000
+    // wait: 44100 = 0x00AC44 -> bit23=0, bits22..0 = 0x00AC44
+    // byte0 = 0b11111_000 = 0xF8
+    // byte1 = 0b100_1111_0 = 0x9E (sr bit23=0)
+    // sr_and_ch (24b) = (44100 << 1) | 0 (chan bit3=0) = 0x015888
+    // ext = (2 << 5) = 0x40 (chan bits 2..0 = 010)
+    ext_esds.push_byte(0xF8u8)
+    ext_esds.push_byte(0x9Eu8)
+    ext_esds.push_u24_be(0x0158_88u32)
+    ext_esds.push_byte(0x40u8)
+    ext_esds.push_byte(0x06u8)
+    ext_esds.push_byte(1u8)
+    ext_esds.push_byte(2u8)
+    finish_box(mut ext_esds, es_start)
+    let es_sub: Reader = open_single_box(ext_esds.view_of(), BOX_ESDS)?
+    let parsed_ext: EsdsBox = EsdsBox.decode(mut es_sub)?
+    assert parsed_ext.es_desc.dec_config.dec_specific.profile == 36u8
+    assert parsed_ext.es_desc.dec_config.dec_specific.freq_index == 15u8
+    assert parsed_ext.es_desc.dec_config.dec_specific.explicit_sample_rate == 44_100u32
+    assert parsed_ext.es_desc.dec_config.dec_specific.chan_conf == 2u8
+
+    // Opus + dOps
+    let opus: OpusBox = OpusBox {
+        data_reference_index: 1u16,
+        channelcount: 2u16,
+        samplesize: 16u16,
+        samplerate: FixedPointU16.new(48000u16),
+        dops: .Some(DOpsBox {
+            version: 0u8,
+            output_channel_count: 2u8,
+            pre_skip: 312u16,
+            input_sample_rate: 48_000u32,
+            output_gain: -256i16,
+            channel_mapping_family: 0u8,
+        }),
+    }
+    let bo: std.bytes.Bytes = std.bytes.Bytes.new()
+    opus.encode(mut bo)
+    let so: Reader = open_single_box(bo.view_of(), BOX_OPUS)?
+    assert OpusBox.decode(mut so)? == opus
+
+    // tx3g
+    let tx3g: Tx3gBox = Tx3gBox.default()
+    let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx3g.encode(mut bt)
+    let st: Reader = open_single_box(bt.view_of(), BOX_TX3G)?
+    assert Tx3gBox.decode(mut st)? == tx3g
+}
+
+test "stts_ctts_stsc_stsz_stco_co64_stss_roundtrip" {
+    let stts: SttsBox = SttsBox {
+        version: 0u8,
+        flags: 0u32,
+        entries: [
+            SttsEntry { sample_count: 100u32, sample_delta: 3000u32 },
+            SttsEntry { sample_count: 1u32, sample_delta: 1500u32 },
+        ],
+    }
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    stts.encode(mut b1)
+    let s1: Reader = open_single_box(b1.view_of(), BOX_STTS)?
+    assert SttsBox.decode(mut s1)? == stts
+
+    let ctts: CttsBox = CttsBox {
+        version: 1u8,
+        flags: 0u32,
+        entries: [
+            CttsEntry { sample_count: 1u32, sample_offset: 3000i32 },
+            CttsEntry { sample_count: 2u32, sample_offset: -1500i32 },
+        ],
+    }
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctts.encode(mut b2)
+    let s2: Reader = open_single_box(b2.view_of(), BOX_CTTS)?
+    assert CttsBox.decode(mut s2)? == ctts
+
+    let stsc: StscBox = StscBox {
+        version: 0u8,
+        flags: 0u32,
+        entries: [
+            StscEntry { first_chunk: 1u32, samples_per_chunk: 4u32, sample_description_index: 1u32, first_sample: 1u32 },
+            StscEntry { first_chunk: 11u32, samples_per_chunk: 2u32, sample_description_index: 1u32, first_sample: 41u32 },
+        ],
+    }
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    stsc.encode(mut b3)
+    let s3: Reader = open_single_box(b3.view_of(), BOX_STSC)?
+    assert StscBox.decode(mut s3)? == stsc
+
+    // stsz uniform + variable
+    let stsz_u: StszBox = StszBox { version: 0u8, flags: 0u32, sample_size: 256u32, sample_count: 40u32, sample_sizes: [] }
+    let b4: std.bytes.Bytes = std.bytes.Bytes.new()
+    stsz_u.encode(mut b4)?
+    let s4: Reader = open_single_box(b4.view_of(), BOX_STSZ)?
+    assert StszBox.decode(mut s4)? == stsz_u
+
+    let stsz_v: StszBox = StszBox { version: 0u8, flags: 0u32, sample_size: 0u32, sample_count: 3u32, sample_sizes: [120u32, 45u32, 88u32] }
+    let b5: std.bytes.Bytes = std.bytes.Bytes.new()
+    stsz_v.encode(mut b5)?
+    let s5: Reader = open_single_box(b5.view_of(), BOX_STSZ)?
+    assert StszBox.decode(mut s5)? == stsz_v
+
+    // stco & co64 & stss
+    let stco: StcoBox = StcoBox { version: 0u8, flags: 0u32, entries: [1024u32, 2048u32, 4096u32] }
+    let b6: std.bytes.Bytes = std.bytes.Bytes.new()
+    stco.encode(mut b6)
+    let s6: Reader = open_single_box(b6.view_of(), BOX_STCO)?
+    assert StcoBox.decode(mut s6)? == stco
+
+    let co64: Co64Box = Co64Box { version: 0u8, flags: 0u32, entries: [0x1_0000_0400u64, 0x2_0000_0800u64] }
+    let b7: std.bytes.Bytes = std.bytes.Bytes.new()
+    co64.encode(mut b7)
+    let s7: Reader = open_single_box(b7.view_of(), BOX_CO64)?
+    assert Co64Box.decode(mut s7)? == co64
+
+    let stss: StssBox = StssBox { version: 0u8, flags: 0u32, entries: [1u32, 31u32, 61u32, 91u32] }
+    let b8: std.bytes.Bytes = std.bytes.Bytes.new()
+    stss.encode(mut b8)
+    let s8: Reader = open_single_box(b8.view_of(), BOX_STSS)?
+    assert StssBox.decode(mut s8)? == stss
+}
+
+test "mvex_moof_mfhd_traf_tfhd_tfdt_trun_roundtrip" {
+    let mvex: MvexBox = MvexBox {
+        mehd: .Some(MehdBox { version: 1u8, flags: 0u32, fragment_duration: 0x1_0000_9999u64 }),
+        trexs: [
+            TrexBox {
+                version: 0u8,
+                flags: 0u32,
+                track_id: 1u32,
+                default_sample_description_index: 1u32,
+                default_sample_duration: 3000u32,
+                default_sample_size: 0u32,
+                default_sample_flags: 0x0101_0000u32,
+            },
+            TrexBox.default(2u32),
+        ],
+    }
+    let bm: std.bytes.Bytes = std.bytes.Bytes.new()
+    mvex.encode(mut bm)?
+    let sm: Reader = open_single_box(bm.view_of(), BOX_MVEX)?
+    assert MvexBox.decode(mut sm)? == mvex
+
+    let moof: MoofBox = MoofBox {
+        offset: 0u64,
+        mfhd: MfhdBox.default(7u32),
+        trafs: [
+            TrafBox {
+                tfhd: TfhdBox {
+                    version: 0u8,
+                    flags: TFHD_FLAG_BASE_DATA_OFFSET
+                        | TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX
+                        | TFHD_FLAG_DEFAULT_SAMPLE_DURATION
+                        | TFHD_FLAG_DEFAULT_SAMPLE_SIZE
+                        | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS,
+                    track_id: 1u32,
+                    base_data_offset: .Some(4096u64),
+                    sample_description_index: .Some(1u32),
+                    default_sample_duration: .Some(3000u32),
+                    default_sample_size: .Some(512u32),
+                    default_sample_flags: .Some(0x0101_0000u32),
+                },
+                tfdt: .Some(TfdtBox {
+                    version: 1u8,
+                    flags: 0u32,
+                    base_media_decode_time: 0x1_0001_2345u64,
+                }),
+                truns: [
+                    TrunBox {
+                        version: 1u8,
+                        flags: TRUN_FLAG_DATA_OFFSET
+                            | TRUN_FLAG_FIRST_SAMPLE_FLAGS
+                            | TRUN_FLAG_SAMPLE_DURATION
+                            | TRUN_FLAG_SAMPLE_SIZE
+                            | TRUN_FLAG_SAMPLE_FLAGS
+                            | TRUN_FLAG_SAMPLE_CTS,
+                        sample_count: 3u32,
+                        data_offset: .Some(256i32),
+                        first_sample_flags: .Some(0x0200_0000u32),
+                        sample_durations: [3000u32, 3000u32, 3000u32],
+                        sample_sizes: [120u32, 45u32, 60u32],
+                        sample_flags: [0x0200_0000u32, 0x0101_0000u32, 0x0101_0000u32],
+                        sample_cts: [0i32, 3000i32, -1500i32],
+                    },
+                ],
+            },
+        ],
+    }
+    let bf: std.bytes.Bytes = std.bytes.Bytes.new()
+    moof.encode(mut bf)?
+    let sf: Reader = open_single_box(bf.view_of(), BOX_MOOF)?
+    assert MoofBox.decode(mut sf, 0u64)? == moof
+}
+
+test "udta_meta_ilst_all_tags_and_quicktime_headerless_meta" {
+    let ilst: IlstBox = IlstBox {
+        items: [
+            IlstItem { tag: TAG_NAM, data: DataBox.text("Big Buck Bunny") },
+            IlstItem { tag: TAG_ART, data: DataBox.text("Blender Foundation") },
+            IlstItem { tag: TAG_ALB, data: DataBox.text("Open Movies") },
+            IlstItem { tag: TAG_DAY, data: DataBox.text("2008") },
+            IlstItem { tag: TAG_TRKN, data: DataBox.binary([0u8, 0u8, 0u8, 3u8, 0u8, 12u8, 0u8, 0u8]) },
+            IlstItem { tag: TAG_DESC, data: DataBox.text("Short animation") },
+            IlstItem { tag: TAG_COVR, data: DataBox { data_type: .Image, locale: 0u32, data: [0xFFu8, 0xD8u8, 0xFFu8] } },
+        ],
+    }
+    let udta: UdtaBox = UdtaBox {
+        meta: .Some(MetaBox {
+            version: 0u8,
+            flags: 0u32,
+            hdlr: .Some(HdlrBox.default(HANDLER_MDIR)),
+            ilst: .Some(ilst),
+        }),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    udta.encode(mut out)
+    let sub: Reader = open_single_box(out.view_of(), BOX_UDTA)?
+    let decoded: UdtaBox = UdtaBox.decode(mut sub)?
+    assert decoded == udta
+    if decoded.meta is .Some(m) {
+        if m.ilst is .Some(il) {
+            assert il.title() == .Some("Big Buck Bunny")
+            assert il.artist() == .Some("Blender Foundation")
+            assert il.album() == .Some("Open Movies")
+            assert il.day() == .Some("2008")
+            assert il.summary() == .Some("Short animation")
+            assert il.track_number() == .Some((3u16, 12u16))
+            assert il.poster().is_some()
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Headerless QuickTime `meta` starting directly with `hdlr` (no 4-byte version/flags)
+    let qt_meta: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ms: u64 = begin_box(mut qt_meta, BOX_META)
+    HdlrBox.default(HANDLER_MDIR).encode(mut qt_meta)
+    let il2: IlstBox = IlstBox {
+        items: [IlstItem { tag: TAG_NAM, data: DataBox.text("QT Clip") }],
+    }
+    il2.encode(mut qt_meta)
+    finish_box(mut qt_meta, ms)
+    let qsub: Reader = open_single_box(qt_meta.view_of(), BOX_META)?
+    let qdec: MetaBox = MetaBox.decode(mut qsub)?
+    if qdec.ilst is .Some(qil) {
+        assert qil.title() == .Some("QT Clip")
+    } else {
+        assert false
+    }
+}
+
+test "meta_hdlr_after_ilst_and_mp4a_wave_qtff" {
+    // 1. `meta` where `ilst` appears BEFORE `hdlr` (real-world TMPGEnc / iTunes pattern)
+    let m: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ms: u64 = begin_box(mut m, BOX_META)
+    write_full_header(mut m, 0u8, 0u32)
+    let il: IlstBox = IlstBox {
+        items: [
+            IlstItem { tag: TAG_NAM, data: DataBox.text("AfterOrder") },
+            IlstItem { tag: TAG_DAY, data: DataBox.text("2025") },
+        ],
+    }
+    il.encode(mut m)
+    HdlrBox.default(HANDLER_MDIR).encode(mut m)
+    finish_box(mut m, ms)
+    let msub: Reader = open_single_box(m.view_of(), BOX_META)?
+    let mdec: MetaBox = MetaBox.decode(mut msub)?
+    assert mdec.hdlr.is_some()
+    if mdec.ilst is .Some(parsed_il) {
+        assert parsed_il.title() == .Some("AfterOrder")
+        assert parsed_il.day() == .Some("2025")
+    } else {
+        assert false
+    }
+
+    // 2. QuickTime `mp4a` v1 with `esds` wrapped inside a `wave` box
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let as_: u64 = begin_box(mut a, BOX_MP4A)
+    write_zeros(mut a, 6u64)
+    a.push_u16_be(1u16) // data_reference_index
+    a.push_u16_be(1u16) // qt_version = 1
+    write_zeros(mut a, 6u64)
+    a.push_u16_be(2u16) // channelcount
+    a.push_u16_be(16u16) // samplesize
+    a.push_u32_be(0u32)
+    a.push_u32_be(FixedPointU16.new(44100u16).raw)
+    write_zeros(mut a, 16u64) // QTFF v1 16-byte extension
+    let ws: u64 = begin_box(mut a, BOX_WAVE)
+    EsdsBox.default().encode(mut a)
+    finish_box(mut a, ws)
+    finish_box(mut a, as_)
+    let asub: Reader = open_single_box(a.view_of(), BOX_MP4A)?
+    let adec: Mp4aBox = Mp4aBox.decode(mut asub)?
+    assert adec.samplerate.value() == 44100u16
+    assert adec.esds.is_some()
+}

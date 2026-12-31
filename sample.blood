@@ -1,0 +1,1031 @@
+/// Zero-copy `Mp4Reader`, track index (`Mp4Track`), random-access and O(1)
+/// sequential sample resolution (`SampleMeta`, `Sample`, `SampleIter`) across
+/// both standard `moov`/`stbl` tables and fragmented `moof`/`traf`/`trun` runs.
+namespace mp4_isobmff
+
+// ---------------------------------------------------------------------------
+// Mp4Span, SampleMeta, Sample
+// ---------------------------------------------------------------------------
+
+/// Zero-copy byte span of an `mdat` box in the input buffer.
+@derive(Copy, Eq, Show)
+pub struct Mp4Span {
+    pub offset: u64
+    pub header_size: u64
+    pub total_size: u64
+    pub payload_offset: u64
+    pub payload_size: u64
+}
+
+/// Resolved timing, sync, and byte-location metadata for one media sample.
+@derive(Copy, Eq, Show)
+pub struct SampleMeta {
+    /// Absolute byte offset in the input stream (typically inside `mdat`).
+    pub offset: u64
+    /// Sample payload byte length.
+    pub size: u32
+    /// Decoding timestamp (DTS) in track timescale units.
+    pub start_time: u64
+    /// Sample duration in track timescale units.
+    pub duration: u32
+    /// Composition time offset (`PTS - DTS`, signed).
+    pub rendering_offset: i32
+    /// True if this sample is a sync sample (keyframe / IDR).
+    pub is_sync: bool
+}
+
+/// Resolved media sample with a zero-copy slice borrowing directly from `mdat`.
+@derive(Copy)
+pub struct Sample {
+    pub offset: u64
+    pub size: u32
+    pub start_time: u64
+    pub duration: u32
+    pub rendering_offset: i32
+    pub is_sync: bool
+    pub bytes: [u8]
+}
+
+@inline(always)
+pub fn Sample.meta(s: Sample) -> SampleMeta {
+    SampleMeta {
+        offset: s.offset,
+        size: s.size,
+        start_time: s.start_time,
+        duration: s.duration,
+        rendering_offset: s.rendering_offset,
+        is_sync: s.is_sync,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mp4Track — lightweight non-cloning index into MoovBox.traks & MoofBox.trafs
+// ---------------------------------------------------------------------------
+
+/// Reference to one `trun` inside `moofs[moof_index].trafs[traf_index].truns[trun_index]`.
+@derive(Copy, Eq, Show)
+pub struct TrafRunRef {
+    pub moof_index: u64
+    pub traf_index: u64
+    pub trun_index: u64
+    pub moof_offset: u64
+    /// 1-based global fragment sample ID where this `trun` begins.
+    pub first_sample_id: u32
+    pub sample_count: u32
+}
+
+/// Indexed track descriptor avoiding any cloning of `TrakBox` or `TrafBox` tables.
+@derive(Eq)
+pub struct Mp4Track {
+    pub track_id: u32
+    /// Index into `Mp4Reader.moov.traks`.
+    pub trak_index: u64
+    /// Defaults inherited from `moov.mvex.trex` (if present).
+    pub default_sample_duration: u32
+    pub default_sample_size: u32
+    pub default_sample_flags: u32
+    /// Fragment sample runs targeting this track (in file order).
+    pub traf_runs: Vec<TrafRunRef>
+    /// Total samples across all `traf_runs` (0 if unfragmented).
+    pub fragment_sample_count: u32
+    /// Total samples in `stbl.stsz`.
+    pub stbl_sample_count: u32
+}
+
+/// Number of active samples for this track (fragment samples if fragmented, else `stbl`).
+@inline(always)
+pub fn Mp4Track.sample_count(t: Mp4Track) -> u32 {
+    if !t.traf_runs.is_empty() {
+        t.fragment_sample_count
+    } else {
+        t.stbl_sample_count
+    }
+}
+
+/// True if this track has at least one `moof`/`traf`/`trun` fragment attached.
+@inline(always)
+pub fn Mp4Track.is_fragmented(t: Mp4Track) -> bool {
+    !t.traf_runs.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Mp4Reader — zero-copy container parser & sample resolver
+// ---------------------------------------------------------------------------
+
+/// Parsed ISOBMFF container holding a zero-copy view of the underlying bytes.
+/// Never copies `mdat` payloads or clones `trak`/`traf` sample tables.
+pub struct Mp4Reader {
+    priv source: [u8]
+    pub file_size: u64
+    pub ftyp: FtypBox
+    pub moov: MoovBox
+    pub moofs: Vec<MoofBox>
+    pub mdat_spans: Vec<Mp4Span>
+    pub tracks: Vec<Mp4Track>
+}
+
+/// Parse an ISOBMFF / MP4 / fMP4 byte slice without copying `mdat` media bytes.
+pub fn Mp4Reader.parse(bytes: [u8]) -> Mp4Reader fails { Mp4Error } {
+    let r: Reader = Reader.new(bytes)
+    let ftyp: Option<FtypBox> = .None
+    let moov: Option<MoovBox> = .None
+    let moofs: Vec<MoofBox> = []
+    let mdat_spans: Vec<Mp4Span> = []
+
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_FTYP {
+            let sub: Reader = r.child(hdr)?
+            ftyp = .Some(FtypBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_MOOV {
+            let sub: Reader = r.child(hdr)?
+            moov = .Some(MoovBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_MOOF {
+            let sub: Reader = r.child(hdr)?
+            moofs.push(MoofBox.decode(mut sub, hdr.offset)?)
+        } else if hdr.box_type == BOX_MDAT {
+            mdat_spans.push(Mp4Span {
+                offset: hdr.offset,
+                header_size: hdr.header_size,
+                total_size: hdr.total_size,
+                payload_offset: hdr.payload_offset,
+                payload_size: hdr.payload_size,
+            })
+        }
+        r.seek(hdr.end_offset())?
+    }
+
+    let .Some(found_ftyp) = ftyp else { fail .BoxNotFound { box_type: BOX_FTYP } }
+    let .Some(found_moov) = moov else { fail .BoxNotFound { box_type: BOX_MOOV } }
+
+    let n_traks: u64 = found_moov.traks.len()
+    let tracks: Vec<Mp4Track> = Vec.with_capacity<Mp4Track>(n_traks)
+    let ti: u64 = 0u64
+    while ti < n_traks {
+        let tid: u32 = found_moov.traks[ti].tkhd.track_id
+        if tid == 0u32 {
+            fail .InvalidData { offset: 0u64, reason: .InvalidTrackId }
+        }
+        let def_dur: u32 = 0u32
+        let def_sz: u32 = 0u32
+        let def_flg: u32 = 0u32
+        if found_moov.mvex is .Some(mvex) {
+            if mvex.find_trex(tid) is .Some(tx) {
+                def_dur = tx.default_sample_duration
+                def_sz = tx.default_sample_size
+                def_flg = tx.default_sample_flags
+            } else if !mvex.trexs.is_empty() {
+                // Fallback to first trex when a single default trex is present.
+                def_dur = mvex.trexs[0u64].default_sample_duration
+                def_sz = mvex.trexs[0u64].default_sample_size
+                def_flg = mvex.trexs[0u64].default_sample_flags
+            }
+        }
+        let stbl_count: u32 = found_moov.traks[ti].mdia.minf.stbl.stsz.sample_count
+        tracks.push(Mp4Track {
+            track_id: tid,
+            trak_index: ti,
+            default_sample_duration: def_dur,
+            default_sample_size: def_sz,
+            default_sample_flags: def_flg,
+            traf_runs: [],
+            fragment_sample_count: 0u32,
+            stbl_sample_count: stbl_count,
+        })
+        ti += 1u64
+    }
+
+    // Attach all `moof` -> `traf` -> `trun` runs to their target track.
+    let mi: u64 = 0u64
+    while mi < moofs.len() {
+        let moof_offset: u64 = moofs[mi].offset
+        let tfi: u64 = 0u64
+        while tfi < moofs[mi].trafs.len() {
+            let tid: u32 = moofs[mi].trafs[tfi].tfhd.track_id
+            let found_idx: Option<u64> = .None
+            let k: u64 = 0u64
+            while k < tracks.len() {
+                if tracks[k].track_id == tid {
+                    found_idx = .Some(k)
+                    break
+                }
+                k += 1u64
+            }
+            let .Some(idx) = found_idx else {
+                fail .TrackNotFound { track_id: tid }
+            }
+            let ri: u64 = 0u64
+            while ri < moofs[mi].trafs[tfi].truns.len() {
+                let sc: u32 = moofs[mi].trafs[tfi].truns[ri].sample_count
+                let cur_total: u64 = tracks[idx].fragment_sample_count.to_u64()
+                let next_total: u64 = cur_total + sc.to_u64()
+                if next_total > 0xFFFF_FFFFu64 {
+                    fail .InvalidData { offset: moof_offset, reason: .TrunOffsetOverflow }
+                }
+                let first_sid: u32 = (cur_total + 1u64).to_u32()
+                tracks[idx].traf_runs.push(TrafRunRef {
+                    moof_index: mi,
+                    traf_index: tfi,
+                    trun_index: ri,
+                    moof_offset,
+                    first_sample_id: first_sid,
+                    sample_count: sc,
+                })
+                tracks[idx].fragment_sample_count = next_total.to_u32()
+                ri += 1u64
+            }
+            tfi += 1u64
+        }
+        mi += 1u64
+    }
+
+    Mp4Reader {
+        source: bytes,
+        file_size: bytes.len(),
+        ftyp: found_ftyp,
+        moov: found_moov,
+        moofs,
+        mdat_spans,
+        tracks,
+    }
+}
+
+/// Borrow the underlying raw file bytes.
+@inline(always)
+pub fn Mp4Reader.source(r: Mp4Reader) -> [u8] {
+    r.source
+}
+
+/// True if at least one `moof` fragment box was parsed.
+@inline(always)
+pub fn Mp4Reader.is_fragmented(r: Mp4Reader) -> bool {
+    !r.moofs.is_empty()
+}
+
+/// Convenience accessor for `moov.udta.meta.ilst` (or `moov.meta.ilst`).
+pub fn Mp4Reader.ilst(r: Mp4Reader) -> Option<view IlstBox> {
+    if r.moov.udta is .Some(udta) {
+        if udta.meta is .Some(meta) {
+            if meta.ilst is .Some(il) {
+                return .Some(il)
+            }
+        }
+    }
+    if r.moov.meta is .Some(meta) {
+        if meta.ilst is .Some(il) {
+            return .Some(il)
+        }
+    }
+    .None
+}
+
+/// Find the index into `r.tracks` for `track_id`.
+pub fn Mp4Reader.track_index(r: Mp4Reader, track_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < r.tracks.len() {
+        if r.tracks[i].track_id == track_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return the track's `TrackType` (`Video`, `Audio`, `Subtitle`, `Unknown`).
+pub fn Mp4Reader.track_type(r: Mp4Reader, track_idx: u64) -> TrackType {
+    let ti: u64 = r.tracks[track_idx].trak_index
+    TrackType.from_handler(r.moov.traks[ti].mdia.hdlr.handler_type)
+}
+
+/// Return the track's `MediaType` derived from `stsd`.
+pub fn Mp4Reader.track_media_type(r: Mp4Reader, track_idx: u64) -> MediaType {
+    let ti: u64 = r.tracks[track_idx].trak_index
+    let stsd: view StsdBox = r.moov.traks[ti].mdia.minf.stbl.stsd
+    if stsd.avc1.is_some() {
+        .H264
+    } else if stsd.hev1.is_some() {
+        .H265
+    } else if stsd.vp09.is_some() {
+        .Vp9
+    } else if stsd.av01.is_some() {
+        .Av1
+    } else if stsd.mp4a.is_some() {
+        .Aac
+    } else if stsd.opus.is_some() {
+        .Opus
+    } else if stsd.tx3g.is_some() {
+        .Ttxt
+    } else if stsd.unknown_codec is .Some(c) {
+        .Unknown { codec: c }
+    } else {
+        .Unknown { codec: FourCC.new(0u32) }
+    }
+}
+
+/// Return the track width (from visual sample entry if present, else `tkhd.width`).
+pub fn Mp4Reader.track_width(r: Mp4Reader, track_idx: u64) -> u16 {
+    let ti: u64 = r.tracks[track_idx].trak_index
+    let stsd: view StsdBox = r.moov.traks[ti].mdia.minf.stbl.stsd
+    if stsd.avc1 is .Some(v) {
+        v.width
+    } else if stsd.hev1 is .Some(v) {
+        v.width
+    } else if stsd.vp09 is .Some(v) {
+        v.width
+    } else if stsd.av01 is .Some(v) {
+        v.width
+    } else {
+        r.moov.traks[ti].tkhd.width.value()
+    }
+}
+
+/// Return the track height (from visual sample entry if present, else `tkhd.height`).
+pub fn Mp4Reader.track_height(r: Mp4Reader, track_idx: u64) -> u16 {
+    let ti: u64 = r.tracks[track_idx].trak_index
+    let stsd: view StsdBox = r.moov.traks[ti].mdia.minf.stbl.stsd
+    if stsd.avc1 is .Some(v) {
+        v.height
+    } else if stsd.hev1 is .Some(v) {
+        v.height
+    } else if stsd.vp09 is .Some(v) {
+        v.height
+    } else if stsd.av01 is .Some(v) {
+        v.height
+    } else {
+        r.moov.traks[ti].tkhd.height.value()
+    }
+}
+
+/// Return the active sample count for `track_id`.
+pub fn Mp4Reader.sample_count(r: Mp4Reader, track_id: u32) -> u32 fails { Mp4Error } {
+    let .Some(idx) = r.track_index(track_id) else {
+        fail .TrackNotFound { track_id }
+    }
+    r.tracks[idx].sample_count()
+}
+
+// ---------------------------------------------------------------------------
+// Internal Sample Table Resolution Helpers (binary search + overflow safety)
+// ---------------------------------------------------------------------------
+
+priv fn stbl_sample_size(stsz: StszBox, sample_id: u32) -> Option<u32> {
+    if sample_id == 0u32 || sample_id > stsz.sample_count {
+        return .None
+    }
+    if stsz.sample_size > 0u32 {
+        return .Some(stsz.sample_size)
+    }
+    let idx: u64 = (sample_id - 1u32).to_u64()
+    if idx < stsz.sample_sizes.len() {
+        .Some(stsz.sample_sizes[idx])
+    } else {
+        .None
+    }
+}
+
+/// Binary search `stsc.entries` for the run containing 1-based `sample_id`.
+priv fn stsc_find_entry(entries: [StscEntry], sample_id: u32) -> Option<u64> {
+    let n: u64 = entries.len()
+    if n == 0u64 || sample_id < entries[0u64].first_sample {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if entries[mid].first_sample <= sample_id {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    .Some(lo)
+}
+
+/// Binary search `stss.entries` for 1-based `sample_id`.
+priv fn stss_contains(entries: [u32], sample_id: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let v: u32 = entries[mid]
+        if v == sample_id {
+            return true
+        } else if v < sample_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn stbl_chunk_offset(stbl: StblBox, chunk_id: u32) -> Option<u64> {
+    if chunk_id == 0u32 {
+        return .None
+    }
+    let idx: u64 = (chunk_id - 1u32).to_u64()
+    if stbl.stco is .Some(stco) {
+        if idx < stco.entries.len() {
+            return .Some(stco.entries[idx].to_u64())
+        }
+        return .None
+    }
+    if stbl.co64 is .Some(co64) {
+        if idx < co64.entries.len() {
+            return .Some(co64.entries[idx])
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn stbl_sample_time(stts: SttsBox, sample_id: u32) -> Option<(u64, u32)> fails { Mp4Error } {
+    if sample_id == 0u32 {
+        return .None
+    }
+    let cur_sample: u64 = 1u64
+    let elapsed: u64 = 0u64
+    let sid64: u64 = sample_id.to_u64()
+    let i: u64 = 0u64
+    while i < stts.entries.len() {
+        let e: SttsEntry = stts.entries[i]
+        let cnt: u64 = e.sample_count.to_u64()
+        let next_sample: u64 = cur_sample + cnt
+        if sid64 < next_sample {
+            let start_time: u64 = elapsed + (sid64 - cur_sample) * e.sample_delta.to_u64()
+            return .Some((start_time, e.sample_delta))
+        }
+        let span: u64 = cnt * e.sample_delta.to_u64()
+        if span > std.u64.MAX - elapsed {
+            fail .InvalidData { offset: 0u64, reason: .SttsOverflow }
+        }
+        elapsed += span
+        cur_sample = next_sample
+        i += 1u64
+    }
+    .None
+}
+
+priv fn stbl_sample_cts(ctts_opt: Option<CttsBox>, sample_id: u32) -> i32 {
+    let .Some(ctts) = ctts_opt else { return 0i32 }
+    let cur_sample: u64 = 1u64
+    let sid64: u64 = sample_id.to_u64()
+    let i: u64 = 0u64
+    while i < ctts.entries.len() {
+        let e: CttsEntry = ctts.entries[i]
+        let next_sample: u64 = cur_sample + e.sample_count.to_u64()
+        if sid64 < next_sample {
+            return e.sample_offset
+        }
+        cur_sample = next_sample
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn add_signed_offset(base: u64, delta: i32) -> u64 fails { Mp4Error } {
+    if delta >= 0i32 {
+        let d: u64 = delta.to_u64()
+        if d > std.u64.MAX - base {
+            fail .InvalidData { offset: base, reason: .TrunOffsetOverflow }
+        }
+        base + d
+    } else {
+        // Avoid `-i32::MIN` overflow by working in i64.
+        let neg: u64 = (0i64 - delta.to_i64()).to_u64()
+        if neg > base {
+            fail .InvalidData { offset: base, reason: .TrunOffsetOverflow }
+        }
+        base - neg
+    }
+}
+
+/// Resolve `SampleMeta` strictly from `moov.traks[ti].mdia.minf.stbl`.
+pub fn Mp4Reader.stbl_sample_meta(
+    r: Mp4Reader,
+    track_idx: u64,
+    sample_id: u32,
+) -> Option<SampleMeta> fails { Mp4Error } {
+    let ti: u64 = r.tracks[track_idx].trak_index
+    let stbl: view StblBox = r.moov.traks[ti].mdia.minf.stbl
+    let .Some(size) = stbl_sample_size(stbl.stsz, sample_id) else {
+        return .None
+    }
+    let .Some(stsc_idx) = stsc_find_entry(stbl.stsc.entries.view_of(), sample_id) else {
+        return .None
+    }
+    let se: StscEntry = stbl.stsc.entries[stsc_idx]
+    if se.samples_per_chunk == 0u32 {
+        fail .InvalidData { offset: 0u64, reason: .StscEmpty }
+    }
+    let rel: u32 = sample_id - se.first_sample
+    let chunk_idx_delta: u32 = rel / se.samples_per_chunk
+    let in_chunk: u32 = rel % se.samples_per_chunk
+    let chunk_id_64: u64 = se.first_chunk.to_u64() + chunk_idx_delta.to_u64()
+    if chunk_id_64 > 0xFFFF_FFFFu64 {
+        fail .InvalidData { offset: 0u64, reason: .StscSampleOverflow }
+    }
+    let .Some(chunk_off) = stbl_chunk_offset(stbl, chunk_id_64.to_u32()) else {
+        return .None
+    }
+
+    let first_in_chunk: u32 = sample_id - in_chunk
+    let inner_off: u64 = 0u64
+    if stbl.stsz.sample_size > 0u32 {
+        inner_off = in_chunk.to_u64() * stbl.stsz.sample_size.to_u64()
+    } else {
+        let s: u32 = first_in_chunk
+        while s < sample_id {
+            inner_off += stbl.stsz.sample_sizes[(s - 1u32).to_u64()].to_u64()
+            s += 1u32
+        }
+    }
+    if inner_off > std.u64.MAX - chunk_off {
+        fail .InvalidData { offset: chunk_off, reason: .StscSampleOverflow }
+    }
+    let offset: u64 = chunk_off + inner_off
+
+    let .Some((start_time, duration)) = stbl_sample_time(stbl.stts, sample_id)? else {
+        return .None
+    }
+    let rendering_offset: i32 = stbl_sample_cts(stbl.ctts, sample_id)
+    let is_sync: bool = if stbl.stss is .Some(stss) {
+        stss_contains(stss.entries.view_of(), sample_id)
+    } else {
+        true
+    }
+
+    .Some(SampleMeta {
+        offset,
+        size,
+        start_time,
+        duration,
+        rendering_offset,
+        is_sync,
+    })
+}
+
+/// Resolve `SampleMeta` strictly from attached `moof`/`traf`/`trun` fragments.
+pub fn Mp4Reader.fragment_sample_meta(
+    r: Mp4Reader,
+    track_idx: u64,
+    sample_id: u32,
+) -> Option<SampleMeta> fails { Mp4Error } {
+    let track: view Mp4Track = r.tracks[track_idx]
+    if sample_id == 0u32 || sample_id > track.fragment_sample_count || track.traf_runs.is_empty() {
+        return .None
+    }
+    // Locate the TrafRunRef containing `sample_id` (binary search over `first_sample_id`).
+    let lo: u64 = 0u64
+    let hi: u64 = track.traf_runs.len()
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if track.traf_runs[mid].first_sample_id <= sample_id {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let rr: TrafRunRef = track.traf_runs[lo]
+    let sample_idx: u64 = (sample_id - rr.first_sample_id).to_u64()
+    if sample_idx >= rr.sample_count.to_u64() {
+        return .None
+    }
+
+    let traf: view TrafBox = r.moofs[rr.moof_index].trafs[rr.traf_index]
+    let trun: view TrunBox = traf.truns[rr.trun_index]
+
+    let def_dur: u32 = traf.tfhd.default_sample_duration ?? track.default_sample_duration
+    let def_sz: u32 = traf.tfhd.default_sample_size ?? track.default_sample_size
+    let def_flg: u32 = traf.tfhd.default_sample_flags ?? track.default_sample_flags
+
+    let base_off: u64 = traf.tfhd.base_data_offset ?? rr.moof_offset
+    if trun.data_offset is .Some(doff) {
+        base_off = add_signed_offset(base_off, doff)?
+    }
+
+    let has_sz: bool = (trun.flags & TRUN_FLAG_SAMPLE_SIZE) != 0u32
+    let size: u32 = if has_sz { trun.sample_sizes[sample_idx] } else { def_sz }
+    let byte_off: u64 = base_off
+    if has_sz {
+        let i: u64 = 0u64
+        while i < sample_idx {
+            let sz_i: u64 = trun.sample_sizes[i].to_u64()
+            if sz_i > std.u64.MAX - byte_off {
+                fail .InvalidData { offset: byte_off, reason: .TrunOffsetOverflow }
+            }
+            byte_off += sz_i
+            i += 1u64
+        }
+    } else {
+        let step: u64 = sample_idx * def_sz.to_u64()
+        if step > std.u64.MAX - byte_off {
+            fail .InvalidData { offset: byte_off, reason: .TrunOffsetOverflow }
+        }
+        byte_off += step
+    }
+
+    let base_dts: u64 = if traf.tfdt is .Some(dt) { dt.base_media_decode_time } else { 0u64 }
+    let has_dur: bool = (trun.flags & TRUN_FLAG_SAMPLE_DURATION) != 0u32
+    let duration: u32 = if has_dur { trun.sample_durations[sample_idx] } else { def_dur }
+    let start_time: u64 = base_dts
+    if has_dur {
+        let i: u64 = 0u64
+        while i < sample_idx {
+            let d_i: u64 = trun.sample_durations[i].to_u64()
+            if d_i > std.u64.MAX - start_time {
+                fail .InvalidData { offset: base_off, reason: .TrunDurationOverflow }
+            }
+            start_time += d_i
+            i += 1u64
+        }
+    } else {
+        let dstep: u64 = sample_idx * def_dur.to_u64()
+        if dstep > std.u64.MAX - start_time {
+            fail .InvalidData { offset: base_off, reason: .TrunDurationOverflow }
+        }
+        start_time += dstep
+    }
+
+    let rendering_offset: i32 = if (trun.flags & TRUN_FLAG_SAMPLE_CTS) != 0u32 {
+        trun.sample_cts[sample_idx]
+    } else {
+        0i32
+    }
+
+    let sflags: u32 = if sample_idx == 0u64 && trun.first_sample_flags is .Some(ff) {
+        ff
+    } else if (trun.flags & TRUN_FLAG_SAMPLE_FLAGS) != 0u32 {
+        trun.sample_flags[sample_idx]
+    } else {
+        def_flg
+    }
+    let is_sync: bool = (sflags & SAMPLE_FLAG_IS_NON_SYNC) == 0u32
+
+    .Some(SampleMeta {
+        offset: byte_off,
+        size,
+        start_time,
+        duration,
+        rendering_offset,
+        is_sync,
+    })
+}
+
+/// Resolve `SampleMeta` for `(track_id, sample_id)` (1-based `sample_id`).
+/// Uses `moof`/`traf`/`trun` when the track has fragments attached, otherwise `moov`/`stbl`.
+pub fn Mp4Reader.sample_meta(
+    r: Mp4Reader,
+    track_id: u32,
+    sample_id: u32,
+) -> Option<SampleMeta> fails { Mp4Error } {
+    let .Some(track_idx) = r.track_index(track_id) else {
+        fail .TrackNotFound { track_id }
+    }
+    if r.tracks[track_idx].is_fragmented() {
+        r.fragment_sample_meta(track_idx, sample_id)?
+    } else {
+        r.stbl_sample_meta(track_idx, sample_id)?
+    }
+}
+
+/// Borrow the zero-copy `[u8]` slice for a resolved `SampleMeta` from `mdat` / input bytes.
+@inline(always)
+pub fn Mp4Reader.sample_bytes(r: Mp4Reader, meta: SampleMeta) -> [u8] fails { Mp4Error } {
+    let sz: u64 = meta.size.to_u64()
+    if meta.offset > r.source.len() || sz > r.source.len() - meta.offset {
+        fail .SampleOutOfBounds {
+            offset: meta.offset,
+            size: sz,
+            file_len: r.source.len(),
+        }
+    }
+    r.source[meta.offset..meta.offset + sz]
+}
+
+/// Read one sample `(track_id, sample_id)` (1-based) returning timing, sync flag,
+/// and a zero-copy `[u8]` slice directly into `mdat`.
+pub fn Mp4Reader.read_sample(
+    r: Mp4Reader,
+    track_id: u32,
+    sample_id: u32,
+) -> Option<Sample> fails { Mp4Error } {
+    let .Some(meta) = r.sample_meta(track_id, sample_id)? else {
+        return .None
+    }
+    let bytes: [u8] = r.sample_bytes(meta)?
+    .Some(Sample {
+        offset: meta.offset,
+        size: meta.size,
+        start_time: meta.start_time,
+        duration: meta.duration,
+        rendering_offset: meta.rendering_offset,
+        is_sync: meta.is_sync,
+        bytes,
+    })
+}
+
+/// Read one sample directly from `stbl` even when `moof` fragments are also present.
+pub fn Mp4Reader.read_stbl_sample(
+    r: Mp4Reader,
+    track_id: u32,
+    sample_id: u32,
+) -> Option<Sample> fails { Mp4Error } {
+    let .Some(track_idx) = r.track_index(track_id) else {
+        fail .TrackNotFound { track_id }
+    }
+    let .Some(meta) = r.stbl_sample_meta(track_idx, sample_id)? else {
+        return .None
+    }
+    let bytes: [u8] = r.sample_bytes(meta)?
+    .Some(Sample {
+        offset: meta.offset,
+        size: meta.size,
+        start_time: meta.start_time,
+        duration: meta.duration,
+        rendering_offset: meta.rendering_offset,
+        is_sync: meta.is_sync,
+        bytes,
+    })
+}
+
+/// Read one sample directly from attached `moof`/`traf`/`trun` fragments.
+pub fn Mp4Reader.read_fragment_sample(
+    r: Mp4Reader,
+    track_id: u32,
+    sample_id: u32,
+) -> Option<Sample> fails { Mp4Error } {
+    let .Some(track_idx) = r.track_index(track_id) else {
+        fail .TrackNotFound { track_id }
+    }
+    let .Some(meta) = r.fragment_sample_meta(track_idx, sample_id)? else {
+        return .None
+    }
+    let bytes: [u8] = r.sample_bytes(meta)?
+    .Some(Sample {
+        offset: meta.offset,
+        size: meta.size,
+        start_time: meta.start_time,
+        duration: meta.duration,
+        rendering_offset: meta.rendering_offset,
+        is_sync: meta.is_sync,
+        bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SampleIter — O(1)-per-sample zero-allocation sequential sample iterator
+// ---------------------------------------------------------------------------
+
+/// Stateful O(1)-per-sample cursor advancing over all active samples of one track
+/// with zero heap allocations.
+pub struct SampleIter {
+    priv track_idx: u64
+    priv is_frag: bool
+    priv next_sid: u32
+    priv total_samples: u32
+
+    // stbl cursor state
+    priv stsc_idx: u64
+    priv chunk_id: u32
+    priv in_chunk: u32
+    priv cur_offset: u64
+    priv stts_idx: u64
+    priv stts_used: u32
+    priv cur_dts: u64
+    priv ctts_idx: u64
+    priv ctts_used: u32
+    priv stss_idx: u64
+
+    // fragment cursor state
+    priv run_idx: u64
+    priv run_sample_idx: u64
+    priv frag_offset: u64
+    priv frag_dts: u64
+    priv frag_initialized: bool
+}
+
+/// Create a zero-allocation sequential `SampleIter` for `r.tracks[track_idx]`.
+pub fn Mp4Reader.samples_at(r: Mp4Reader, track_idx: u64) -> SampleIter {
+    let track: view Mp4Track = r.tracks[track_idx]
+    let is_frag: bool = track.is_fragmented()
+    let total: u32 = track.sample_count()
+    SampleIter {
+        track_idx,
+        is_frag,
+        next_sid: 1u32,
+        total_samples: total,
+        stsc_idx: 0u64,
+        chunk_id: 0u32,
+        in_chunk: 0u32,
+        cur_offset: 0u64,
+        stts_idx: 0u64,
+        stts_used: 0u32,
+        cur_dts: 0u64,
+        ctts_idx: 0u64,
+        ctts_used: 0u32,
+        stss_idx: 0u64,
+        run_idx: 0u64,
+        run_sample_idx: 0u64,
+        frag_offset: 0u64,
+        frag_dts: 0u64,
+        frag_initialized: false,
+    }
+}
+
+/// Create a zero-allocation sequential `SampleIter` for `track_id`.
+pub fn Mp4Reader.samples(r: Mp4Reader, track_id: u32) -> SampleIter fails { Mp4Error } {
+    let .Some(idx) = r.track_index(track_id) else {
+        fail .TrackNotFound { track_id }
+    }
+    r.samples_at(idx)
+}
+
+/// Advance `it` and return the next `Sample` (O(1) amortized, 0 heap allocations).
+pub fn SampleIter.next(mut it: SampleIter, r: Mp4Reader) -> Option<Sample> fails { Mp4Error } {
+    if it.next_sid > it.total_samples {
+        return .None
+    }
+    let sid: u32 = it.next_sid
+    it.next_sid += 1u32
+
+    if it.is_frag {
+        let track: view Mp4Track = r.tracks[it.track_idx]
+        while it.run_idx < track.traf_runs.len() {
+            let rr: TrafRunRef = track.traf_runs[it.run_idx]
+            if it.run_sample_idx < rr.sample_count.to_u64() {
+                let traf: view TrafBox = r.moofs[rr.moof_index].trafs[rr.traf_index]
+                let trun: view TrunBox = traf.truns[rr.trun_index]
+                if !it.frag_initialized {
+                    let base_off: u64 = traf.tfhd.base_data_offset ?? rr.moof_offset
+                    if trun.data_offset is .Some(doff) {
+                        base_off = add_signed_offset(base_off, doff)?
+                    }
+                    it.frag_offset = base_off
+                    it.frag_dts = if traf.tfdt is .Some(dt) {
+                        dt.base_media_decode_time
+                    } else {
+                        0u64
+                    }
+                    it.frag_initialized = true
+                }
+                let idx: u64 = it.run_sample_idx
+                let def_dur: u32 = traf.tfhd.default_sample_duration ?? track.default_sample_duration
+                let def_sz: u32 = traf.tfhd.default_sample_size ?? track.default_sample_size
+                let def_flg: u32 = traf.tfhd.default_sample_flags ?? track.default_sample_flags
+
+                let size: u32 = if (trun.flags & TRUN_FLAG_SAMPLE_SIZE) != 0u32 {
+                    trun.sample_sizes[idx]
+                } else {
+                    def_sz
+                }
+                let duration: u32 = if (trun.flags & TRUN_FLAG_SAMPLE_DURATION) != 0u32 {
+                    trun.sample_durations[idx]
+                } else {
+                    def_dur
+                }
+                let rendering_offset: i32 = if (trun.flags & TRUN_FLAG_SAMPLE_CTS) != 0u32 {
+                    trun.sample_cts[idx]
+                } else {
+                    0i32
+                }
+                let sflags: u32 = if idx == 0u64 && trun.first_sample_flags is .Some(ff) {
+                    ff
+                } else if (trun.flags & TRUN_FLAG_SAMPLE_FLAGS) != 0u32 {
+                    trun.sample_flags[idx]
+                } else {
+                    def_flg
+                }
+                let is_sync: bool = (sflags & SAMPLE_FLAG_IS_NON_SYNC) == 0u32
+                let off: u64 = it.frag_offset
+                let dts: u64 = it.frag_dts
+
+                it.frag_offset += size.to_u64()
+                it.frag_dts += duration.to_u64()
+                it.run_sample_idx += 1u64
+                if it.run_sample_idx >= rr.sample_count.to_u64() {
+                    it.run_idx += 1u64
+                    it.run_sample_idx = 0u64
+                    it.frag_initialized = false
+                }
+
+                let meta: SampleMeta = SampleMeta {
+                    offset: off,
+                    size,
+                    start_time: dts,
+                    duration,
+                    rendering_offset,
+                    is_sync,
+                }
+                let bytes: [u8] = r.sample_bytes(meta)?
+                return .Some(Sample {
+                    offset: off,
+                    size,
+                    start_time: dts,
+                    duration,
+                    rendering_offset,
+                    is_sync,
+                    bytes,
+                })
+            }
+            it.run_idx += 1u64
+            it.run_sample_idx = 0u64
+            it.frag_initialized = false
+        }
+        return .None
+    }
+
+    // Non-fragmented `stbl` O(1) cursor step.
+    let ti: u64 = r.tracks[it.track_idx].trak_index
+    let stbl: view StblBox = r.moov.traks[ti].mdia.minf.stbl
+    let .Some(size) = stbl_sample_size(stbl.stsz, sid) else { return .None }
+
+    // Advance `stsc` run if needed.
+    if stbl.stsc.entries.is_empty() {
+        fail .InvalidData { offset: 0u64, reason: .StscEmpty }
+    }
+    while it.stsc_idx + 1u64 < stbl.stsc.entries.len()
+        && sid >= stbl.stsc.entries[it.stsc_idx + 1u64].first_sample
+    {
+        it.stsc_idx += 1u64
+        it.chunk_id = 0u32
+        it.in_chunk = 0u32
+    }
+    let se: StscEntry = stbl.stsc.entries[it.stsc_idx]
+    if se.samples_per_chunk == 0u32 {
+        fail .InvalidData { offset: 0u64, reason: .StscEmpty }
+    }
+    if it.chunk_id == 0u32 {
+        it.chunk_id = se.first_chunk
+        it.in_chunk = 0u32
+        let .Some(co) = stbl_chunk_offset(stbl, it.chunk_id) else { return .None }
+        it.cur_offset = co
+    } else if it.in_chunk >= se.samples_per_chunk {
+        it.chunk_id += 1u32
+        it.in_chunk = 0u32
+        let .Some(co) = stbl_chunk_offset(stbl, it.chunk_id) else { return .None }
+        it.cur_offset = co
+    }
+    let off: u64 = it.cur_offset
+    it.cur_offset += size.to_u64()
+    it.in_chunk += 1u32
+
+    // Advance `stts` cursor.
+    while it.stts_idx < stbl.stts.entries.len()
+        && it.stts_used >= stbl.stts.entries[it.stts_idx].sample_count
+    {
+        it.stts_idx += 1u64
+        it.stts_used = 0u32
+    }
+    if it.stts_idx >= stbl.stts.entries.len() {
+        return .None
+    }
+    let duration: u32 = stbl.stts.entries[it.stts_idx].sample_delta
+    let dts: u64 = it.cur_dts
+    it.cur_dts += duration.to_u64()
+    it.stts_used += 1u32
+
+    // Advance `ctts` cursor.
+    let rendering_offset: i32 = 0i32
+    if stbl.ctts is .Some(ctts) {
+        while it.ctts_idx < ctts.entries.len()
+            && it.ctts_used >= ctts.entries[it.ctts_idx].sample_count
+        {
+            it.ctts_idx += 1u64
+            it.ctts_used = 0u32
+        }
+        if it.ctts_idx < ctts.entries.len() {
+            rendering_offset = ctts.entries[it.ctts_idx].sample_offset
+            it.ctts_used += 1u32
+        }
+    }
+
+    // Advance `stss` cursor (sorted ascending 1-based sync sample numbers).
+    let is_sync: bool = true
+    if stbl.stss is .Some(stss) {
+        while it.stss_idx < stss.entries.len() && stss.entries[it.stss_idx] < sid {
+            it.stss_idx += 1u64
+        }
+        is_sync = it.stss_idx < stss.entries.len() && stss.entries[it.stss_idx] == sid
+    }
+
+    let meta: SampleMeta = SampleMeta {
+        offset: off,
+        size,
+        start_time: dts,
+        duration,
+        rendering_offset,
+        is_sync,
+    }
+    let bytes: [u8] = r.sample_bytes(meta)?
+    .Some(Sample {
+        offset: off,
+        size,
+        start_time: dts,
+        duration,
+        rendering_offset,
+        is_sync,
+        bytes,
+    })
+}

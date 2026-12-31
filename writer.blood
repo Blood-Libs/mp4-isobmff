@@ -1,0 +1,547 @@
+/// Pure Blood ISO/IEC 14496-12 MP4 & fMP4 (`moof`) writer (`Mp4Writer`,
+/// `write_mp4`, `write_moof`).
+namespace mp4_isobmff
+
+// ---------------------------------------------------------------------------
+// High-level Configuration & Writer Types
+// ---------------------------------------------------------------------------
+
+/// Container configuration for `Mp4Writer`.
+@derive(Eq)
+pub struct Mp4Config {
+    pub major_brand: FourCC
+    pub minor_version: u32
+    pub compatible_brands: Vec<FourCC>
+    pub timescale: u32
+}
+
+pub fn Mp4Config.default() -> Mp4Config {
+    Mp4Config {
+        major_brand: BRAND_ISOM,
+        minor_version: 512u32,
+        compatible_brands: [BRAND_ISOM, BRAND_ISO2, BRAND_AVC1, BRAND_MP41],
+        timescale: 1000u32,
+    }
+}
+
+/// Codec-specific configuration for creating a new track in `Mp4Writer`.
+@derive(Eq)
+pub enum TrackMediaConfig {
+    Avc {
+        pub width: u16
+        pub height: u16
+        pub sps: Vec<u8>
+        pub pps: Vec<u8>
+    }
+    Hevc {
+        pub width: u16
+        pub height: u16
+        pub hvcc: HvcCBox
+    }
+    Aac {
+        pub bitrate: u32
+        pub profile: u8
+        pub freq_index: u8
+        pub chan_conf: u8
+    }
+    Opus {
+        pub channels: u8
+        pub sample_rate: u32
+        pub pre_skip: u16
+    }
+    Ttxt
+}
+
+/// Track creation parameters for `Mp4Writer.add_track`.
+@derive(Eq)
+pub struct TrackConfig {
+    pub track_type: TrackType
+    pub timescale: u32
+    pub language: Iso639Lang
+    pub media: TrackMediaConfig
+}
+
+/// One sample to append to a track via `Mp4Writer.write_sample`.
+@derive(Copy)
+pub struct SampleInput {
+    pub duration: u32
+    pub rendering_offset: i32
+    pub is_sync: bool
+    pub bytes: [u8]
+}
+
+priv struct TrackBuildState {
+    pub trak: TrakBox
+    pub sample_id: u32
+    pub media_duration: u64
+    pub is_uniform_size: bool
+    pub uniform_size: u32
+    pub rel_chunk_offsets: Vec<u64>
+    pub ctts_entries: Vec<CttsEntry>
+    pub ctts_version: u8
+    pub stss_entries: Vec<u32>
+    pub has_non_sync: bool
+}
+
+/// In-memory pure Blood MP4 muxer building valid `.mp4` files with round-trip parity.
+pub struct Mp4Writer {
+    priv config: Mp4Config
+    priv tracks: Vec<TrackBuildState>
+    priv mdat_buf: std.bytes.Bytes
+    priv ilst: Option<IlstBox>
+    priv force_co64: bool
+}
+
+/// Create a new `Mp4Writer` from an `Mp4Config`.
+pub fn Mp4Writer.new(config: Mp4Config) -> Mp4Writer {
+    Mp4Writer {
+        config: config.clone(),
+        tracks: [],
+        mdat_buf: std.bytes.Bytes.new(),
+        ilst: .None,
+        force_co64: false,
+    }
+}
+
+/// Attach optional iTunes metadata (`moov.udta.meta.ilst`).
+pub fn Mp4Writer.set_metadata(mut w: Mp4Writer, move ilst: IlstBox) {
+    w.ilst = .Some(ilst)
+}
+
+/// Force 64-bit `co64` chunk offset boxes even for files smaller than 4 GiB.
+pub fn Mp4Writer.set_force_co64(mut w: Mp4Writer, enabled: bool) {
+    w.force_co64 = enabled
+}
+
+/// Add a track and return its 1-based `track_id`.
+pub fn Mp4Writer.add_track(mut w: Mp4Writer, config: TrackConfig) -> u32 {
+    let track_id: u32 = (w.tracks.len() + 1u64).to_u32()
+    let tkhd: TkhdBox = TkhdBox.default(track_id)
+    let mdhd: MdhdBox = MdhdBox {
+        version: 0u8,
+        flags: 0u32,
+        creation_time: 0u64,
+        modification_time: 0u64,
+        timescale: config.timescale,
+        duration: 0u64,
+        language: config.language,
+    }
+    let handler_name: str = match config.track_type {
+        .Video => "VideoHandler",
+        .Audio => "SoundHandler",
+        .Subtitle => "SubtitleHandler",
+        .Unknown { .. } => "Handler",
+    }
+    let hdlr: HdlrBox = HdlrBox {
+        version: 0u8,
+        flags: 0u32,
+        handler_type: config.track_type.to_handler(),
+        name: handler_name,
+    }
+
+    let vmhd: Option<VmhdBox> = .None
+    let smhd: Option<SmhdBox> = .None
+    let stsd: StsdBox = StsdBox.default()
+
+    match config.media {
+        .Avc { width, height, sps, pps } => {
+            tkhd.width = FixedPointU16.new(width)
+            tkhd.height = FixedPointU16.new(height)
+            vmhd = .Some(VmhdBox.default())
+            let avc1: Avc1Box = Avc1Box {
+                data_reference_index: 1u16,
+                width,
+                height,
+                horizresolution: FixedPointU16.new(0x48u16),
+                vertresolution: FixedPointU16.new(0x48u16),
+                frame_count: 1u16,
+                depth: 0x0018u16,
+                avcc: AvcCBox.from_sps_pps(sps.view_of(), pps.view_of()),
+            }
+            stsd.avc1 = .Some(avc1)
+        },
+        .Hevc { width, height, hvcc } => {
+            tkhd.width = FixedPointU16.new(width)
+            tkhd.height = FixedPointU16.new(height)
+            vmhd = .Some(VmhdBox.default())
+            let hev1: Hev1Box = Hev1Box {
+                codec_tag: BOX_HEV1,
+                data_reference_index: 1u16,
+                width,
+                height,
+                horizresolution: FixedPointU16.new(0x48u16),
+                vertresolution: FixedPointU16.new(0x48u16),
+                frame_count: 1u16,
+                depth: 0x0018u16,
+                hvcc: hvcc.clone(),
+            }
+            stsd.hev1 = .Some(hev1)
+        },
+        .Aac { bitrate, profile, freq_index, chan_conf } => {
+            smhd = .Some(SmhdBox.default())
+            let hz: u32 = sample_freq_hz(freq_index)
+            let sr_u16: u16 = if hz > 0u32 && hz <= 65535u32 { hz.to_u16() } else { 48000u16 }
+            let mp4a: Mp4aBox = Mp4aBox {
+                data_reference_index: 1u16,
+                channelcount: chan_conf.to_u16(),
+                samplesize: 16u16,
+                samplerate: FixedPointU16.new(sr_u16),
+                esds: .Some(EsdsBox {
+                    version: 0u8,
+                    flags: 0u32,
+                    es_desc: ESDescriptor {
+                        es_id: track_id.to_u16(),
+                        dec_config: DecoderConfigDescriptor {
+                            object_type_indication: 0x40u8,
+                            stream_type: 0x05u8,
+                            up_stream: 0u8,
+                            buffer_size_db: 0u32,
+                            max_bitrate: bitrate,
+                            avg_bitrate: bitrate,
+                            dec_specific: DecoderSpecificDescriptor {
+                                profile,
+                                freq_index,
+                                chan_conf,
+                                explicit_sample_rate: 0u32,
+                            },
+                        },
+                        sl_config: SLConfigDescriptor { predefined: 2u8 },
+                    },
+                }),
+            }
+            stsd.mp4a = .Some(mp4a)
+        },
+        .Opus { channels, sample_rate, pre_skip } => {
+            smhd = .Some(SmhdBox.default())
+            let opus: OpusBox = OpusBox {
+                data_reference_index: 1u16,
+                channelcount: channels.to_u16(),
+                samplesize: 16u16,
+                samplerate: FixedPointU16.new(48000u16),
+                dops: .Some(DOpsBox {
+                    version: 0u8,
+                    output_channel_count: channels,
+                    pre_skip,
+                    input_sample_rate: sample_rate,
+                    output_gain: 0i16,
+                    channel_mapping_family: 0u8,
+                }),
+            }
+            stsd.opus = .Some(opus)
+        },
+        .Ttxt => {
+            stsd.tx3g = .Some(Tx3gBox.default())
+        },
+    }
+
+    let stbl: StblBox = StblBox {
+        stsd,
+        stts: SttsBox.default(),
+        ctts: .None,
+        stss: .None,
+        stsc: StscBox.default(),
+        stsz: StszBox.default(),
+        stco: .None,
+        co64: .None,
+    }
+    let minf: MinfBox = MinfBox {
+        vmhd,
+        smhd,
+        dinf: .Some(DinfBox.default()),
+        stbl,
+    }
+    let mdia: MdiaBox = MdiaBox { mdhd, hdlr, minf }
+    let trak: TrakBox = TrakBox { tkhd, edts: .None, meta: .None, mdia }
+
+    w.tracks.push(TrackBuildState {
+        trak,
+        sample_id: 0u32,
+        media_duration: 0u64,
+        is_uniform_size: false,
+        uniform_size: 0u32,
+        rel_chunk_offsets: [],
+        ctts_entries: [],
+        ctts_version: 0u8,
+        stss_entries: [],
+        has_non_sync: false,
+    })
+    track_id
+}
+
+/// Append one sample to `track_id` (1-based).
+pub fn Mp4Writer.write_sample(
+    mut w: Mp4Writer,
+    track_id: u32,
+    sample: SampleInput,
+) fails { Mp4Error } {
+    if track_id == 0u32 || track_id.to_u64() > w.tracks.len() {
+        fail .TrackNotFound { track_id }
+    }
+    let idx: u64 = (track_id - 1u32).to_u64()
+    let rel_off: u64 = w.mdat_buf.len()
+    w.mdat_buf.push_bytes(sample.bytes)
+    let sz: u32 = sample.bytes.len().to_u32()
+
+    let sid: u32 = w.tracks[idx].sample_id + 1u32
+    w.tracks[idx].sample_id = sid
+    w.tracks[idx].media_duration += sample.duration.to_u64()
+    w.tracks[idx].rel_chunk_offsets.push(rel_off)
+
+    // Update `stsz` (keep uniform sample_size if all samples match).
+    if sid == 1u32 {
+        if sz > 0u32 {
+            w.tracks[idx].is_uniform_size = true
+            w.tracks[idx].uniform_size = sz
+            w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_size = sz
+        } else {
+            w.tracks[idx].is_uniform_size = false
+            w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_size = 0u32
+            w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_sizes.push(0u32)
+        }
+    } else if w.tracks[idx].is_uniform_size {
+        if sz != w.tracks[idx].uniform_size {
+            w.tracks[idx].is_uniform_size = false
+            let prev: u32 = w.tracks[idx].uniform_size
+            w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_size = 0u32
+            let k: u32 = 1u32
+            while k < sid {
+                w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_sizes.push(prev)
+                k += 1u32
+            }
+            w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_sizes.push(sz)
+        }
+    } else {
+        w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_sizes.push(sz)
+    }
+    w.tracks[idx].trak.mdia.minf.stbl.stsz.sample_count = sid
+
+    // Update `stts` (run-length compressed).
+    let stts_len: u64 = w.tracks[idx].trak.mdia.minf.stbl.stts.entries.len()
+    if stts_len > 0u64
+        && w.tracks[idx].trak.mdia.minf.stbl.stts.entries[stts_len - 1u64].sample_delta == sample.duration
+    {
+        w.tracks[idx].trak.mdia.minf.stbl.stts.entries[stts_len - 1u64].sample_count += 1u32
+    } else {
+        w.tracks[idx].trak.mdia.minf.stbl.stts.entries.push(SttsEntry {
+            sample_count: 1u32,
+            sample_delta: sample.duration,
+        })
+    }
+
+    // Update `ctts` lazily only when a non-zero rendering offset occurs.
+    if sample.rendering_offset != 0i32 || !w.tracks[idx].ctts_entries.is_empty() {
+        if sample.rendering_offset < 0i32 {
+            w.tracks[idx].ctts_version = 1u8
+        }
+        if w.tracks[idx].ctts_entries.is_empty() && sid > 1u32 {
+            w.tracks[idx].ctts_entries.push(CttsEntry { sample_count: sid - 1u32, sample_offset: 0i32 })
+        }
+        let clen: u64 = w.tracks[idx].ctts_entries.len()
+        if clen > 0u64 && w.tracks[idx].ctts_entries[clen - 1u64].sample_offset == sample.rendering_offset {
+            w.tracks[idx].ctts_entries[clen - 1u64].sample_count += 1u32
+        } else {
+            w.tracks[idx].ctts_entries.push(CttsEntry {
+                sample_count: 1u32,
+                sample_offset: sample.rendering_offset,
+            })
+        }
+    }
+
+    // Update `stss` (sync samples).
+    if !sample.is_sync {
+        w.tracks[idx].has_non_sync = true
+    } else {
+        w.tracks[idx].stss_entries.push(sid)
+    }
+}
+
+/// Finalize and serialize the complete `.mp4` container (`ftyp` + `mdat` + `moov`).
+pub fn Mp4Writer.finish(w: Mp4Writer) -> Vec<u8> fails { Mp4Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w.mdat_buf.len() + 2048u64)
+
+    // 1. Write `ftyp`
+    let ftyp: FtypBox = FtypBox {
+        major_brand: w.config.major_brand,
+        minor_version: w.config.minor_version,
+        compatible_brands: w.config.compatible_brands.clone(),
+    }
+    ftyp.encode(mut out)
+
+    // 2. Write `mdat` (using 64-bit largesize automatically if payload + 8 > u32::MAX)
+    let mdat_payload: [u8] = w.mdat_buf.view_of()
+    let mdat_total: u64 = mdat_payload.len() + HEADER_SIZE
+    let use_large_mdat: bool = mdat_total > 0xFFFF_FFFFu64
+    let mdat_hdr_size: u64 = if use_large_mdat { LARGE_HEADER_SIZE } else { HEADER_SIZE }
+    write_box_header(mut out, BOX_MDAT, mdat_payload.len() + mdat_hdr_size)
+    let mdat_data_start: u64 = out.len()
+    out.push_bytes(mdat_payload)
+
+    // 3. Assemble `moov` with finalized chunk offsets & durations
+    let movie_timescale: u32 = if w.config.timescale > 0u32 { w.config.timescale } else { 1000u32 }
+    let max_movie_dur: u64 = 0u64
+    let traks: Vec<TrakBox> = Vec.with_capacity<TrakBox>(w.tracks.len())
+
+    let i: u64 = 0u64
+    while i < w.tracks.len() {
+        let trak: TrakBox = w.tracks[i].trak.clone()
+        let mdur: u64 = w.tracks[i].media_duration
+        let mts: u64 = if trak.mdia.mdhd.timescale > 0u32 {
+            trak.mdia.mdhd.timescale.to_u64()
+        } else {
+            1000u64
+        }
+        let tk_dur: u64 = (mdur * movie_timescale.to_u64()) / mts
+        if tk_dur > max_movie_dur {
+            max_movie_dur = tk_dur
+        }
+
+        trak.mdia.mdhd.duration = mdur
+        if mdur > 0xFFFF_FFFFu64 {
+            trak.mdia.mdhd.version = 1u8
+        }
+        trak.tkhd.duration = tk_dur
+        if tk_dur > 0xFFFF_FFFFu64 {
+            trak.tkhd.version = 1u8
+        }
+
+        // Single-run `stsc`: 1 sample per chunk for every written sample.
+        if !w.tracks[i].rel_chunk_offsets.is_empty() {
+            trak.mdia.minf.stbl.stsc = StscBox {
+                version: 0u8,
+                flags: 0u32,
+                entries: [StscEntry {
+                    first_chunk: 1u32,
+                    samples_per_chunk: 1u32,
+                    sample_description_index: 1u32,
+                    first_sample: 1u32,
+                }],
+            }
+        }
+
+        // Choose `co64` if forced or any chunk offset exceeds 32-bit range, else `stco`.
+        let needs_64: bool = w.force_co64
+        let n_chunks: u64 = w.tracks[i].rel_chunk_offsets.len()
+        if !needs_64 && n_chunks > 0u64 {
+            let last_off: u64 = mdat_data_start + w.tracks[i].rel_chunk_offsets[n_chunks - 1u64]
+            if last_off > 0xFFFF_FFFFu64 {
+                needs_64 = true
+            }
+        }
+
+        if needs_64 {
+            let entries64: Vec<u64> = Vec.with_capacity<u64>(n_chunks)
+            let c: u64 = 0u64
+            while c < n_chunks {
+                entries64.push(mdat_data_start + w.tracks[i].rel_chunk_offsets[c])
+                c += 1u64
+            }
+            trak.mdia.minf.stbl.stco = .None
+            trak.mdia.minf.stbl.co64 = .Some(Co64Box { version: 0u8, flags: 0u32, entries: entries64 })
+        } else {
+            let entries32: Vec<u32> = Vec.with_capacity<u32>(n_chunks)
+            let c: u64 = 0u64
+            while c < n_chunks {
+                entries32.push((mdat_data_start + w.tracks[i].rel_chunk_offsets[c]).to_u32())
+                c += 1u64
+            }
+            trak.mdia.minf.stbl.stco = .Some(StcoBox { version: 0u8, flags: 0u32, entries: entries32 })
+            trak.mdia.minf.stbl.co64 = .None
+        }
+
+        // Attach `ctts` if any sample had non-zero composition offset.
+        if !w.tracks[i].ctts_entries.is_empty() {
+            trak.mdia.minf.stbl.ctts = .Some(CttsBox {
+                version: w.tracks[i].ctts_version,
+                flags: 0u32,
+                entries: w.tracks[i].ctts_entries.clone(),
+            })
+        }
+
+        // If every sample was sync (e.g. audio), omit `stss` per ISO/IEC 14496-12 §8.6.2.
+        if w.tracks[i].has_non_sync {
+            trak.mdia.minf.stbl.stss = .Some(StssBox {
+                version: 0u8,
+                flags: 0u32,
+                entries: w.tracks[i].stss_entries.clone(),
+            })
+        } else {
+            trak.mdia.minf.stbl.stss = .None
+        }
+
+        traks.push(trak)
+        i += 1u64
+    }
+
+    let mvhd: MvhdBox = MvhdBox.default()
+    mvhd.timescale = movie_timescale
+    mvhd.duration = max_movie_dur
+    if max_movie_dur > 0xFFFF_FFFFu64 {
+        mvhd.version = 1u8
+    }
+    mvhd.next_track_id = (w.tracks.len() + 1u64).to_u32()
+
+    let udta: Option<UdtaBox> = if w.ilst is .Some(il) {
+        .Some(UdtaBox {
+            meta: .Some(MetaBox {
+                version: 0u8,
+                flags: 0u32,
+                hdlr: .Some(HdlrBox.default(HANDLER_MDIR)),
+                ilst: .Some(il.clone()),
+            }),
+        })
+    } else {
+        .None
+    }
+
+    let moov: MoovBox = MoovBox {
+        mvhd,
+        mvex: .None,
+        traks,
+        meta: .None,
+        udta,
+    }
+    moov.encode(mut out)?
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Direct Box-Level Writers (`write_mp4` and `write_moof`)
+// ---------------------------------------------------------------------------
+
+/// Serialize a standalone `ftyp` + `moov` + optional `moof`s + `mdat` container.
+pub fn write_mp4(
+    ftyp: FtypBox,
+    moov: MoovBox,
+    moofs: [MoofBox],
+    mdat_payload: [u8],
+) -> Vec<u8> fails { Mp4Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mdat_payload.len() + 1024u64)
+    ftyp.encode(mut out)
+    moov.encode(mut out)?
+    let i: u64 = 0u64
+    while i < moofs.len() {
+        moofs[i].encode(mut out)?
+        i += 1u64
+    }
+    if mdat_payload.len() > 0u64 {
+        let total: u64 = mdat_payload.len() + HEADER_SIZE
+        let hdr_sz: u64 = if total > 0xFFFF_FFFFu64 { LARGE_HEADER_SIZE } else { HEADER_SIZE }
+        write_box_header(mut out, BOX_MDAT, mdat_payload.len() + hdr_sz)
+        out.push_bytes(mdat_payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize a standalone CMAF / fMP4 `moof` box (and optional trailing `mdat`).
+pub fn write_moof(moof: MoofBox, mdat_payload: [u8]) -> Vec<u8> fails { Mp4Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mdat_payload.len() + 256u64)
+    moof.encode(mut out)?
+    if mdat_payload.len() > 0u64 {
+        let total: u64 = mdat_payload.len() + HEADER_SIZE
+        let hdr_sz: u64 = if total > 0xFFFF_FFFFu64 { LARGE_HEADER_SIZE } else { HEADER_SIZE }
+        write_box_header(mut out, BOX_MDAT, mdat_payload.len() + hdr_sz)
+        out.push_bytes(mdat_payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,61 @@
+/// Error taxonomy for ISO Base Media File Format (ISO/IEC 14496-12) parsing,
+/// sample lookup, and encoding.
+///
+/// All variants are `@derive(Copy, Eq, Show)` and allocate zero heap memory so
+/// zero-allocation box iteration and `@budget(max_heap_allocs: 0)` tests stay
+/// allocation-free even on error paths.
+namespace mp4_isobmff
+
+/// Granular invalid-data reason code carried by `Mp4Error.InvalidData`.
+@derive(Copy, Eq, Show)
+pub enum InvalidReason {
+    FtypUnaligned
+    InvalidLanguage
+    InvalidFourCC
+    InvalidDescriptor
+    EsDescriptorMissing
+    AvcCMissing
+    HvcCMissing
+    VpcCMissing
+    Av1CMissing
+    DOpsMissing
+    StscEmpty
+    StscSampleOverflow
+    StscChunkZero
+    SttsOverflow
+    CttsOverflow
+    TrunOffsetOverflow
+    TrunDurationOverflow
+    SampleCountMismatch
+    InvalidTrackId
+    MissingChunkTable
+    ZeroSampleDelta
+    InvalidDataType
+}
+
+/// Recoverable failure modes for ISOBMFF box parsing, indexing, and writing.
+@derive(Copy, Eq, Show)
+pub enum Mp4Error {
+    /// Input ended before the required number of bytes could be read.
+    UnexpectedEof { pub offset: u64, pub needed: u64 }
+    /// Box header declared an impossible size (e.g. `2..=7` or 64-bit `largesize < 16`).
+    InvalidBoxSize { pub offset: u64, pub size: u64 }
+    /// Child box extends past the end of its enclosing container or input slice.
+    BoxExceedsParent { pub box_type: FourCC, pub size: u64, pub remaining: u64 }
+    /// Container nesting exceeded `MAX_DEPTH` (`32`), preventing stack/recursion DoS.
+    DepthLimit { pub max_depth: u32 }
+    /// FullBox version is unsupported for the given box type.
+    UnsupportedVersion { pub box_type: FourCC, pub version: u8 }
+    /// Required box was missing inside its parent container.
+    BoxNotFound { pub box_type: FourCC }
+    /// Requested `track_id` does not exist in `moov`.
+    TrackNotFound { pub track_id: u32 }
+    /// Requested 1-based `sample_id` does not exist in the track.
+    SampleNotFound { pub track_id: u32, pub sample_id: u32 }
+    /// Table `entry_count` or `sample_count` exceeds what can fit in the box payload (anti-OOM).
+    EntryOverflow { pub box_type: FourCC, pub count: u64, pub remaining: u64 }
+    /// Resolved sample byte range falls outside the input buffer.
+    SampleOutOfBounds { pub offset: u64, pub size: u64, pub file_len: u64 }
+    /// Structural or semantic violation at `offset`.
+    InvalidData { pub offset: u64, pub reason: InvalidReason }
+}

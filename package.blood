@@ -1,0 +1,10 @@
+/// Pure Blood parser and writer for ISO Base Media File Format containers
+/// (ISO/IEC 14496-12 / ISO/IEC 14496-14: `.mp4`, `.m4a`, `.m4v`, `.mov`, fMP4/CMAF).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "mp4_isobmff"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

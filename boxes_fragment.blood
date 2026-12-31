@@ -1,0 +1,392 @@
+/// Fragmented MP4 / CMAF boxes (`moof`, `mfhd`, `traf`, `tfhd`, `tfdt`, `trun`, `emsg`).
+namespace mp4_isobmff
+
+// ---------------------------------------------------------------------------
+// MfhdBox (Movie Fragment Header Box)
+// ---------------------------------------------------------------------------
+
+/// Movie Fragment Header Box (`mfhd`).
+@derive(Copy, Eq, Show)
+pub struct MfhdBox {
+    pub version: u8
+    pub flags: u32
+    pub sequence_number: u32
+}
+
+pub fn MfhdBox.default(sequence_number: u32) -> MfhdBox {
+    MfhdBox { version: 0u8, flags: 0u32, sequence_number }
+}
+
+pub fn MfhdBox.decode(mut r: Reader) -> MfhdBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let sequence_number: u32 = r.read_u32_be()?
+    MfhdBox { version: fh.version, flags: fh.flags, sequence_number }
+}
+
+pub fn MfhdBox.encode(b: MfhdBox, mut out: std.bytes.Bytes) {
+    let start: u64 = begin_box(mut out, BOX_MFHD)
+    write_full_header(mut out, b.version, b.flags)
+    out.push_u32_be(b.sequence_number)
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// TfhdBox (Track Fragment Header Box)
+// ---------------------------------------------------------------------------
+
+pub const TFHD_FLAG_BASE_DATA_OFFSET: u32 = 0x00_0001u32
+pub const TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX: u32 = 0x00_0002u32
+pub const TFHD_FLAG_DEFAULT_SAMPLE_DURATION: u32 = 0x00_0008u32
+pub const TFHD_FLAG_DEFAULT_SAMPLE_SIZE: u32 = 0x00_0010u32
+pub const TFHD_FLAG_DEFAULT_SAMPLE_FLAGS: u32 = 0x00_0020u32
+pub const TFHD_FLAG_DURATION_IS_EMPTY: u32 = 0x01_0000u32
+pub const TFHD_FLAG_DEFAULT_BASE_IS_MOOF: u32 = 0x02_0000u32
+
+/// Track Fragment Header Box (`tfhd`).
+@derive(Copy, Eq, Show)
+pub struct TfhdBox {
+    pub version: u8
+    pub flags: u32
+    pub track_id: u32
+    pub base_data_offset: Option<u64>
+    pub sample_description_index: Option<u32>
+    pub default_sample_duration: Option<u32>
+    pub default_sample_size: Option<u32>
+    pub default_sample_flags: Option<u32>
+}
+
+pub fn TfhdBox.default(track_id: u32) -> TfhdBox {
+    TfhdBox {
+        version: 0u8,
+        flags: TFHD_FLAG_DEFAULT_BASE_IS_MOOF,
+        track_id,
+        base_data_offset: .None,
+        sample_description_index: .None,
+        default_sample_duration: .None,
+        default_sample_size: .None,
+        default_sample_flags: .None,
+    }
+}
+
+pub fn TfhdBox.decode(mut r: Reader) -> TfhdBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let flags: u32 = fh.flags
+    let track_id: u32 = r.read_u32_be()?
+    let base_data_offset: Option<u64> = if (flags & TFHD_FLAG_BASE_DATA_OFFSET) != 0u32 {
+        .Some(r.read_u64_be()?)
+    } else {
+        .None
+    }
+    let sample_description_index: Option<u32> = if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX) != 0u32 {
+        .Some(r.read_u32_be()?)
+    } else {
+        .None
+    }
+    let default_sample_duration: Option<u32> = if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) != 0u32 {
+        .Some(r.read_u32_be()?)
+    } else {
+        .None
+    }
+    let default_sample_size: Option<u32> = if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) != 0u32 {
+        .Some(r.read_u32_be()?)
+    } else {
+        .None
+    }
+    let default_sample_flags: Option<u32> = if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) != 0u32 {
+        .Some(r.read_u32_be()?)
+    } else {
+        .None
+    }
+
+    TfhdBox {
+        version: fh.version,
+        flags,
+        track_id,
+        base_data_offset,
+        sample_description_index,
+        default_sample_duration,
+        default_sample_size,
+        default_sample_flags,
+    }
+}
+
+pub fn TfhdBox.encode(b: TfhdBox, mut out: std.bytes.Bytes) {
+    let flags: u32 = b.flags
+    if b.base_data_offset.is_some() { flags |= TFHD_FLAG_BASE_DATA_OFFSET }
+    if b.sample_description_index.is_some() { flags |= TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX }
+    if b.default_sample_duration.is_some() { flags |= TFHD_FLAG_DEFAULT_SAMPLE_DURATION }
+    if b.default_sample_size.is_some() { flags |= TFHD_FLAG_DEFAULT_SAMPLE_SIZE }
+    if b.default_sample_flags.is_some() { flags |= TFHD_FLAG_DEFAULT_SAMPLE_FLAGS }
+
+    let start: u64 = begin_box(mut out, BOX_TFHD)
+    write_full_header(mut out, b.version, flags)
+    out.push_u32_be(b.track_id)
+    if b.base_data_offset is .Some(v) { out.push_u64_be(v) }
+    if b.sample_description_index is .Some(v) { out.push_u32_be(v) }
+    if b.default_sample_duration is .Some(v) { out.push_u32_be(v) }
+    if b.default_sample_size is .Some(v) { out.push_u32_be(v) }
+    if b.default_sample_flags is .Some(v) { out.push_u32_be(v) }
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// TfdtBox (Track Fragment Base Media Decode Time Box, v0/v1)
+// ---------------------------------------------------------------------------
+
+/// Track Fragment Decode Time Box (`tfdt`, v0 32-bit / v1 64-bit).
+@derive(Copy, Eq, Show)
+pub struct TfdtBox {
+    pub version: u8
+    pub flags: u32
+    pub base_media_decode_time: u64
+}
+
+pub fn TfdtBox.decode(mut r: Reader) -> TfdtBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    let base_media_decode_time: u64 = if fh.version == 1u8 {
+        r.read_u64_be()?
+    } else if fh.version == 0u8 {
+        r.read_u32_be()?.to_u64()
+    } else {
+        fail .UnsupportedVersion { box_type: BOX_TFDT, version: fh.version }
+    }
+    TfdtBox { version: fh.version, flags: fh.flags, base_media_decode_time }
+}
+
+pub fn TfdtBox.encode(b: TfdtBox, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    if b.version > 1u8 {
+        fail .UnsupportedVersion { box_type: BOX_TFDT, version: b.version }
+    }
+    let start: u64 = begin_box(mut out, BOX_TFDT)
+    write_full_header(mut out, b.version, b.flags)
+    if b.version == 1u8 {
+        out.push_u64_be(b.base_media_decode_time)
+    } else {
+        out.push_u32_be(b.base_media_decode_time.to_u32())
+    }
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// TrunBox (Track Fragment Run Box)
+// ---------------------------------------------------------------------------
+
+pub const TRUN_FLAG_DATA_OFFSET: u32 = 0x0001u32
+pub const TRUN_FLAG_FIRST_SAMPLE_FLAGS: u32 = 0x0004u32
+pub const TRUN_FLAG_SAMPLE_DURATION: u32 = 0x0100u32
+pub const TRUN_FLAG_SAMPLE_SIZE: u32 = 0x0200u32
+pub const TRUN_FLAG_SAMPLE_FLAGS: u32 = 0x0400u32
+pub const TRUN_FLAG_SAMPLE_CTS: u32 = 0x0800u32
+
+/// Sample flags bit 16 (`sample_is_non_sync_sample`, ISO/IEC 14496-12 §8.8.3.1).
+pub const SAMPLE_FLAG_IS_NON_SYNC: u32 = 0x0001_0000u32
+
+/// Track Fragment Run Box (`trun`).
+@derive(Eq)
+pub struct TrunBox {
+    pub version: u8
+    pub flags: u32
+    pub sample_count: u32
+    pub data_offset: Option<i32>
+    pub first_sample_flags: Option<u32>
+    pub sample_durations: Vec<u32>
+    pub sample_sizes: Vec<u32>
+    pub sample_flags: Vec<u32>
+    pub sample_cts: Vec<i32>
+}
+
+pub fn TrunBox.default() -> TrunBox {
+    TrunBox {
+        version: 0u8,
+        flags: 0u32,
+        sample_count: 0u32,
+        data_offset: .None,
+        first_sample_flags: .None,
+        sample_durations: [],
+        sample_sizes: [],
+        sample_flags: [],
+        sample_cts: [],
+    }
+}
+
+pub fn TrunBox.decode(mut r: Reader) -> TrunBox fails { Mp4Error } {
+    let fh: FullBoxHeader = r.read_full_header()?
+    if fh.version > 1u8 {
+        fail .UnsupportedVersion { box_type: BOX_TRUN, version: fh.version }
+    }
+    let flags: u32 = fh.flags
+    let sample_count: u32 = r.read_u32_be()?
+    let data_offset: Option<i32> = if (flags & TRUN_FLAG_DATA_OFFSET) != 0u32 {
+        .Some(r.read_i32_be()?)
+    } else {
+        .None
+    }
+    let first_sample_flags: Option<u32> = if (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) != 0u32 {
+        .Some(r.read_u32_be()?)
+    } else {
+        .None
+    }
+
+    let has_dur: bool = (flags & TRUN_FLAG_SAMPLE_DURATION) != 0u32
+    let has_size: bool = (flags & TRUN_FLAG_SAMPLE_SIZE) != 0u32
+    let has_flags: bool = (flags & TRUN_FLAG_SAMPLE_FLAGS) != 0u32
+    let has_cts: bool = (flags & TRUN_FLAG_SAMPLE_CTS) != 0u32
+
+    let per_sample: u64 = (if has_dur { 4u64 } else { 0u64 })
+        + (if has_size { 4u64 } else { 0u64 })
+        + (if has_flags { 4u64 } else { 0u64 })
+        + (if has_cts { 4u64 } else { 0u64 })
+
+    let count: u64 = sample_count.to_u64()
+    check_table_bounds(BOX_TRUN, count, per_sample, r.remaining())?
+
+    let sample_durations: Vec<u32> = if has_dur { Vec.with_capacity<u32>(count) } else { [] }
+    let sample_sizes: Vec<u32> = if has_size { Vec.with_capacity<u32>(count) } else { [] }
+    let sample_flags: Vec<u32> = if has_flags { Vec.with_capacity<u32>(count) } else { [] }
+    let sample_cts: Vec<i32> = if has_cts { Vec.with_capacity<i32>(count) } else { [] }
+
+    let i: u64 = 0u64
+    while i < count {
+        if has_dur { sample_durations.push(r.read_u32_be()?) }
+        if has_size { sample_sizes.push(r.read_u32_be()?) }
+        if has_flags { sample_flags.push(r.read_u32_be()?) }
+        if has_cts { sample_cts.push(r.read_i32_be()?) }
+        i += 1u64
+    }
+
+    TrunBox {
+        version: fh.version,
+        flags,
+        sample_count,
+        data_offset,
+        first_sample_flags,
+        sample_durations,
+        sample_sizes,
+        sample_flags,
+        sample_cts,
+    }
+}
+
+pub fn TrunBox.encode(b: TrunBox, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    let count: u64 = b.sample_count.to_u64()
+    let has_dur: bool = (b.flags & TRUN_FLAG_SAMPLE_DURATION) != 0u32
+    let has_size: bool = (b.flags & TRUN_FLAG_SAMPLE_SIZE) != 0u32
+    let has_flags: bool = (b.flags & TRUN_FLAG_SAMPLE_FLAGS) != 0u32
+    let has_cts: bool = (b.flags & TRUN_FLAG_SAMPLE_CTS) != 0u32
+
+    if (has_dur && b.sample_durations.len() != count)
+        || (has_size && b.sample_sizes.len() != count)
+        || (has_flags && b.sample_flags.len() != count)
+        || (has_cts && b.sample_cts.len() != count)
+    {
+        fail .InvalidData { offset: out.len(), reason: .SampleCountMismatch }
+    }
+
+    let flags: u32 = b.flags
+    if b.data_offset.is_some() { flags |= TRUN_FLAG_DATA_OFFSET }
+    if b.first_sample_flags.is_some() { flags |= TRUN_FLAG_FIRST_SAMPLE_FLAGS }
+
+    let start: u64 = begin_box(mut out, BOX_TRUN)
+    write_full_header(mut out, b.version, flags)
+    out.push_u32_be(b.sample_count)
+    if b.data_offset is .Some(v) { out.push_u32_be(v.to_u32()) }
+    if b.first_sample_flags is .Some(v) { out.push_u32_be(v) }
+
+    let i: u64 = 0u64
+    while i < count {
+        if has_dur { out.push_u32_be(b.sample_durations[i]) }
+        if has_size { out.push_u32_be(b.sample_sizes[i]) }
+        if has_flags { out.push_u32_be(b.sample_flags[i]) }
+        if has_cts { out.push_u32_be(b.sample_cts[i].to_u32()) }
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+// ---------------------------------------------------------------------------
+// TrafBox & MoofBox (Track Fragment & Movie Fragment)
+// ---------------------------------------------------------------------------
+
+/// Track Fragment Box (`traf`).
+@derive(Eq)
+pub struct TrafBox {
+    pub tfhd: TfhdBox
+    pub tfdt: Option<TfdtBox>
+    pub truns: Vec<TrunBox>
+}
+
+pub fn TrafBox.decode(mut r: Reader) -> TrafBox fails { Mp4Error } {
+    let tfhd: Option<TfhdBox> = .None
+    let tfdt: Option<TfdtBox> = .None
+    let truns: Vec<TrunBox> = []
+
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_TFHD {
+            let sub: Reader = r.child(hdr)?
+            tfhd = .Some(TfhdBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_TFDT {
+            let sub: Reader = r.child(hdr)?
+            tfdt = .Some(TfdtBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_TRUN {
+            let sub: Reader = r.child(hdr)?
+            truns.push(TrunBox.decode(mut sub)?)
+        }
+        r.seek(hdr.end_offset())?
+    }
+
+    let .Some(found_tfhd) = tfhd else { fail .BoxNotFound { box_type: BOX_TFHD } }
+    TrafBox { tfhd: found_tfhd, tfdt, truns }
+}
+
+pub fn TrafBox.encode(b: TrafBox, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    let start: u64 = begin_box(mut out, BOX_TRAF)
+    b.tfhd.encode(mut out)
+    if b.tfdt is .Some(dt) { dt.encode(mut out)? }
+    let i: u64 = 0u64
+    while i < b.truns.len() {
+        b.truns[i].encode(mut out)?
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}
+
+/// Movie Fragment Box (`moof`), recording its byte `offset` in the file for `trun.data_offset` resolution.
+@derive(Eq)
+pub struct MoofBox {
+    /// Byte offset of this `moof` box in the enclosing stream (0 for standalone fragments).
+    pub offset: u64
+    pub mfhd: MfhdBox
+    pub trafs: Vec<TrafBox>
+}
+
+pub fn MoofBox.decode(mut r: Reader, offset: u64) -> MoofBox fails { Mp4Error } {
+    let mfhd: Option<MfhdBox> = .None
+    let trafs: Vec<TrafBox> = []
+
+    while !r.is_empty() {
+        let hdr: BoxHeader = r.read_box_header()?
+        if hdr.box_type == BOX_MFHD {
+            let sub: Reader = r.child(hdr)?
+            mfhd = .Some(MfhdBox.decode(mut sub)?)
+        } else if hdr.box_type == BOX_TRAF {
+            let sub: Reader = r.child(hdr)?
+            trafs.push(TrafBox.decode(mut sub)?)
+        }
+        r.seek(hdr.end_offset())?
+    }
+
+    let .Some(found_mfhd) = mfhd else { fail .BoxNotFound { box_type: BOX_MFHD } }
+    MoofBox { offset, mfhd: found_mfhd, trafs }
+}
+
+pub fn MoofBox.encode(b: MoofBox, mut out: std.bytes.Bytes) fails { Mp4Error } {
+    let start: u64 = begin_box(mut out, BOX_MOOF)
+    b.mfhd.encode(mut out)
+    let i: u64 = 0u64
+    while i < b.trafs.len() {
+        b.trafs[i].encode(mut out)?
+        i += 1u64
+    }
+    finish_box(mut out, start)
+}

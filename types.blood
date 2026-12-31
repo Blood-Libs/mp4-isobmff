@@ -1,0 +1,610 @@
+/// Core ISOBMFF primitives: `FourCC`, box/handler/brand constants, fixed-point
+/// numbers (`FixedPointU16`, `FixedPointU8`, `FixedPointI8`), `Matrix3x3`,
+/// `Iso639Lang`, media/track/codec enums, and timestamp helpers.
+namespace mp4_isobmff
+
+// ---------------------------------------------------------------------------
+// FourCC (4-byte ISO/IEC 14496-12 box / brand / handler identifier)
+// ---------------------------------------------------------------------------
+
+/// Four-character code stored as a big-endian `u32`.
+@derive(Copy, Eq, Hash)
+pub struct FourCC {
+    pub raw: u32
+}
+
+/// Construct a `FourCC` from a big-endian `u32` constant.
+@inline(always)
+pub fn FourCC.new(raw: u32) -> FourCC {
+    FourCC { raw }
+}
+
+/// Construct a `FourCC` from four individual bytes.
+@inline(always)
+pub fn FourCC.from_bytes(a: u8, b: u8, c: u8, d: u8) -> FourCC {
+    let raw: u32 = (a.to_u32() << 24u32)
+        | (b.to_u32() << 16u32)
+        | (c.to_u32() << 8u32)
+        | d.to_u32()
+    FourCC { raw }
+}
+
+/// Parse a 4-byte ASCII/UTF-8 string into a `FourCC`.
+pub fn FourCC.from_str(s: str) -> FourCC fails { Mp4Error } {
+    if s.len() != 4u64 {
+        fail .InvalidData { offset: 0u64, reason: .InvalidFourCC }
+    }
+    FourCC.from_bytes(s.byte(0u64), s.byte(1u64), s.byte(2u64), s.byte(3u64))
+}
+
+/// Return the raw big-endian `u32` value.
+@inline(always)
+pub fn FourCC.to_u32(f: FourCC) -> u32 {
+    f.raw
+}
+
+/// Return the four constituent bytes in big-endian order.
+@inline(always)
+pub fn FourCC.to_bytes(f: FourCC) -> [u8; 4] {
+    [
+        ((f.raw >> 24u32) & 0xFFu32).to_u8(),
+        ((f.raw >> 16u32) & 0xFFu32).to_u8(),
+        ((f.raw >> 8u32) & 0xFFu32).to_u8(),
+        (f.raw & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn push_fourcc_byte(mut s: str, b: u8) {
+    if b >= 0x20u8 && b <= 0x7Eu8 {
+        s.push_byte(b)
+    } else if b == 0xA9u8 {
+        s.push("©")
+    } else {
+        s.push("\\x")
+        s.push_byte(hex_nibble((b >> 4u8) & 0x0Fu8) & 0x7Fu8)
+        s.push_byte(hex_nibble(b & 0x0Fu8) & 0x7Fu8)
+    }
+}
+
+/// Format a `FourCC` as printable ASCII (`ftyp`, `©nam`, or `\xHH` escapes).
+pub fn FourCC.to_str(f: FourCC) -> str {
+    let s: str = ""
+    let b: [u8; 4] = f.to_bytes()
+    push_fourcc_byte(mut s, b[0u64])
+    push_fourcc_byte(mut s, b[1u64])
+    push_fourcc_byte(mut s, b[2u64])
+    push_fourcc_byte(mut s, b[3u64])
+    s
+}
+
+impl std.Show for FourCC {
+    fn show(x: Self, mut s: str) {
+        let b: [u8; 4] = x.to_bytes()
+        push_fourcc_byte(mut s, b[0u64])
+        push_fourcc_byte(mut s, b[1u64])
+        push_fourcc_byte(mut s, b[2u64])
+        push_fourcc_byte(mut s, b[3u64])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard ISOBMFF Box FourCC Constants
+// ---------------------------------------------------------------------------
+
+pub const BOX_FTYP: FourCC = FourCC { raw: 0x6674_7970u32 } // "ftyp"
+pub const BOX_MOOV: FourCC = FourCC { raw: 0x6D6F_6F76u32 } // "moov"
+pub const BOX_MVHD: FourCC = FourCC { raw: 0x6D76_6864u32 } // "mvhd"
+pub const BOX_TRAK: FourCC = FourCC { raw: 0x7472_616Bu32 } // "trak"
+pub const BOX_TKHD: FourCC = FourCC { raw: 0x746B_6864u32 } // "tkhd"
+pub const BOX_EDTS: FourCC = FourCC { raw: 0x6564_7473u32 } // "edts"
+pub const BOX_ELST: FourCC = FourCC { raw: 0x656C_7374u32 } // "elst"
+pub const BOX_MDIA: FourCC = FourCC { raw: 0x6D64_6961u32 } // "mdia"
+pub const BOX_MDHD: FourCC = FourCC { raw: 0x6D64_6864u32 } // "mdhd"
+pub const BOX_HDLR: FourCC = FourCC { raw: 0x6864_6C72u32 } // "hdlr"
+pub const BOX_MINF: FourCC = FourCC { raw: 0x6D69_6E66u32 } // "minf"
+pub const BOX_VMHD: FourCC = FourCC { raw: 0x766D_6864u32 } // "vmhd"
+pub const BOX_SMHD: FourCC = FourCC { raw: 0x736D_6864u32 } // "smhd"
+pub const BOX_DINF: FourCC = FourCC { raw: 0x6469_6E66u32 } // "dinf"
+pub const BOX_DREF: FourCC = FourCC { raw: 0x6472_6566u32 } // "dref"
+pub const BOX_URL: FourCC = FourCC { raw: 0x7572_6C20u32 } // "url "
+pub const BOX_STBL: FourCC = FourCC { raw: 0x7374_626Cu32 } // "stbl"
+pub const BOX_STSD: FourCC = FourCC { raw: 0x7374_7364u32 } // "stsd"
+pub const BOX_AVC1: FourCC = FourCC { raw: 0x6176_6331u32 } // "avc1"
+pub const BOX_AVCC: FourCC = FourCC { raw: 0x6176_6343u32 } // "avcC"
+pub const BOX_HEV1: FourCC = FourCC { raw: 0x6865_7631u32 } // "hev1"
+pub const BOX_HVC1: FourCC = FourCC { raw: 0x6876_6331u32 } // "hvc1"
+pub const BOX_HVCC: FourCC = FourCC { raw: 0x6876_6343u32 } // "hvcC"
+pub const BOX_VP09: FourCC = FourCC { raw: 0x7670_3039u32 } // "vp09"
+pub const BOX_VPCC: FourCC = FourCC { raw: 0x7670_6343u32 } // "vpcC"
+pub const BOX_AV01: FourCC = FourCC { raw: 0x6176_3031u32 } // "av01"
+pub const BOX_AV1C: FourCC = FourCC { raw: 0x6176_3143u32 } // "av1C"
+pub const BOX_MP4A: FourCC = FourCC { raw: 0x6D70_3461u32 } // "mp4a"
+pub const BOX_ESDS: FourCC = FourCC { raw: 0x6573_6473u32 } // "esds"
+pub const BOX_OPUS: FourCC = FourCC { raw: 0x4F70_7573u32 } // "Opus"
+pub const BOX_DOPS: FourCC = FourCC { raw: 0x644F_7073u32 } // "dOps"
+pub const BOX_TX3G: FourCC = FourCC { raw: 0x7478_3367u32 } // "tx3g"
+pub const BOX_STTS: FourCC = FourCC { raw: 0x7374_7473u32 } // "stts"
+pub const BOX_CTTS: FourCC = FourCC { raw: 0x6374_7473u32 } // "ctts"
+pub const BOX_STSC: FourCC = FourCC { raw: 0x7374_7363u32 } // "stsc"
+pub const BOX_STSZ: FourCC = FourCC { raw: 0x7374_737Au32 } // "stsz"
+pub const BOX_STCO: FourCC = FourCC { raw: 0x7374_636Fu32 } // "stco"
+pub const BOX_CO64: FourCC = FourCC { raw: 0x636F_3634u32 } // "co64"
+pub const BOX_STSS: FourCC = FourCC { raw: 0x7374_7373u32 } // "stss"
+pub const BOX_MVEX: FourCC = FourCC { raw: 0x6D76_6578u32 } // "mvex"
+pub const BOX_TREX: FourCC = FourCC { raw: 0x7472_6578u32 } // "trex"
+pub const BOX_MEHD: FourCC = FourCC { raw: 0x6D65_6864u32 } // "mehd"
+pub const BOX_MOOF: FourCC = FourCC { raw: 0x6D6F_6F66u32 } // "moof"
+pub const BOX_MFHD: FourCC = FourCC { raw: 0x6D66_6864u32 } // "mfhd"
+pub const BOX_TRAF: FourCC = FourCC { raw: 0x7472_6166u32 } // "traf"
+pub const BOX_TFHD: FourCC = FourCC { raw: 0x7466_6864u32 } // "tfhd"
+pub const BOX_TFDT: FourCC = FourCC { raw: 0x7466_6474u32 } // "tfdt"
+pub const BOX_TRUN: FourCC = FourCC { raw: 0x7472_756Eu32 } // "trun"
+pub const BOX_MDAT: FourCC = FourCC { raw: 0x6D64_6174u32 } // "mdat"
+pub const BOX_FREE: FourCC = FourCC { raw: 0x6672_6565u32 } // "free"
+pub const BOX_SKIP: FourCC = FourCC { raw: 0x736B_6970u32 } // "skip"
+pub const BOX_WIDE: FourCC = FourCC { raw: 0x7769_6465u32 } // "wide"
+pub const BOX_WAVE: FourCC = FourCC { raw: 0x7761_7665u32 } // "wave"
+pub const BOX_UDTA: FourCC = FourCC { raw: 0x7564_7461u32 } // "udta"
+pub const BOX_META: FourCC = FourCC { raw: 0x6D65_7461u32 } // "meta"
+pub const BOX_ILST: FourCC = FourCC { raw: 0x696C_7374u32 } // "ilst"
+pub const BOX_DATA: FourCC = FourCC { raw: 0x6461_7461u32 } // "data"
+pub const BOX_UUID: FourCC = FourCC { raw: 0x7575_6964u32 } // "uuid"
+pub const BOX_EMSG: FourCC = FourCC { raw: 0x656D_7367u32 } // "emsg"
+
+// iTunes / QuickTime metadata atom FourCCs inside `ilst`
+pub const TAG_NAM: FourCC = FourCC { raw: 0xA96E_616Du32 } // "©nam" (title)
+pub const TAG_ART: FourCC = FourCC { raw: 0xA941_5254u32 } // "©ART" (artist)
+pub const TAG_ALB: FourCC = FourCC { raw: 0xA961_6C62u32 } // "©alb" (album)
+pub const TAG_DAY: FourCC = FourCC { raw: 0xA964_6179u32 } // "©day" (year/date)
+pub const TAG_TRKN: FourCC = FourCC { raw: 0x7472_6B6Eu32 } // "trkn" (track number)
+pub const TAG_COVR: FourCC = FourCC { raw: 0x636F_7672u32 } // "covr" (cover art)
+pub const TAG_DESC: FourCC = FourCC { raw: 0x6465_7363u32 } // "desc" (summary/description)
+
+// Standard Handler Types (`hdlr`)
+pub const HANDLER_VIDE: FourCC = FourCC { raw: 0x7669_6465u32 } // "vide"
+pub const HANDLER_SOUN: FourCC = FourCC { raw: 0x736F_756Eu32 } // "soun"
+pub const HANDLER_SUBT: FourCC = FourCC { raw: 0x7375_6274u32 } // "subt"
+pub const HANDLER_SBTL: FourCC = FourCC { raw: 0x7362_746Cu32 } // "sbtl"
+pub const HANDLER_MDIR: FourCC = FourCC { raw: 0x6D64_6972u32 } // "mdir"
+
+// Common `ftyp` Brands
+pub const BRAND_ISOM: FourCC = FourCC { raw: 0x6973_6F6Du32 } // "isom"
+pub const BRAND_ISO2: FourCC = FourCC { raw: 0x6973_6F32u32 } // "iso2"
+pub const BRAND_ISO5: FourCC = FourCC { raw: 0x6973_6F35u32 } // "iso5"
+pub const BRAND_ISO6: FourCC = FourCC { raw: 0x6973_6F36u32 } // "iso6"
+pub const BRAND_AVC1: FourCC = FourCC { raw: 0x6176_6331u32 } // "avc1"
+pub const BRAND_MP41: FourCC = FourCC { raw: 0x6D70_3431u32 } // "mp41"
+pub const BRAND_MP42: FourCC = FourCC { raw: 0x6D70_3432u32 } // "mp42"
+pub const BRAND_DASH: FourCC = FourCC { raw: 0x6461_7368u32 } // "dash"
+pub const BRAND_CMAF: FourCC = FourCC { raw: 0x636D_6663u32 } // "cmfc"
+pub const BRAND_QT: FourCC = FourCC { raw: 0x7174_2020u32 } // "qt  "
+
+// ---------------------------------------------------------------------------
+// Fixed-Point Numbers (16.16 unsigned, 8.8 unsigned, 8.8 signed)
+// ---------------------------------------------------------------------------
+
+/// Unsigned 16.16 fixed-point number (e.g. `mvhd.rate`, `tkhd.width/height`, sample rate).
+@derive(Copy, Eq, Show)
+pub struct FixedPointU16 {
+    pub raw: u32
+}
+
+@inline(always)
+pub fn FixedPointU16.new(int_part: u16) -> FixedPointU16 {
+    FixedPointU16 { raw: int_part.to_u32() << 16u32 }
+}
+
+@inline(always)
+pub fn FixedPointU16.from_raw(raw: u32) -> FixedPointU16 {
+    FixedPointU16 { raw }
+}
+
+@inline(always)
+pub fn FixedPointU16.value(fp: FixedPointU16) -> u16 {
+    (fp.raw >> 16u32).to_u16()
+}
+
+@inline(always)
+pub fn FixedPointU16.frac(fp: FixedPointU16) -> u16 {
+    (fp.raw & 0xFFFFu32).to_u16()
+}
+
+@inline(always)
+pub fn FixedPointU16.raw_value(fp: FixedPointU16) -> u32 {
+    fp.raw
+}
+
+/// Unsigned 8.8 fixed-point number (e.g. `mvhd.volume`, `tkhd.volume`).
+@derive(Copy, Eq, Show)
+pub struct FixedPointU8 {
+    pub raw: u16
+}
+
+@inline(always)
+pub fn FixedPointU8.new(int_part: u8) -> FixedPointU8 {
+    FixedPointU8 { raw: int_part.to_u16() << 8u16 }
+}
+
+@inline(always)
+pub fn FixedPointU8.from_raw(raw: u16) -> FixedPointU8 {
+    FixedPointU8 { raw }
+}
+
+@inline(always)
+pub fn FixedPointU8.value(fp: FixedPointU8) -> u8 {
+    (fp.raw >> 8u16).to_u8()
+}
+
+@inline(always)
+pub fn FixedPointU8.frac(fp: FixedPointU8) -> u8 {
+    (fp.raw & 0xFFu16).to_u8()
+}
+
+@inline(always)
+pub fn FixedPointU8.raw_value(fp: FixedPointU8) -> u16 {
+    fp.raw
+}
+
+/// Signed 8.8 fixed-point number (e.g. `smhd.balance`).
+@derive(Copy, Eq, Show)
+pub struct FixedPointI8 {
+    pub raw: i16
+}
+
+@inline(always)
+pub fn FixedPointI8.new(int_part: i8) -> FixedPointI8 {
+    FixedPointI8 { raw: (int_part.to_i16().to_u16() << 8u16).to_i16() }
+}
+
+@inline(always)
+pub fn FixedPointI8.from_raw(raw: i16) -> FixedPointI8 {
+    FixedPointI8 { raw }
+}
+
+@inline(always)
+pub fn FixedPointI8.value(fp: FixedPointI8) -> i8 {
+    (fp.raw / 256i16).to_i8()
+}
+
+@inline(always)
+pub fn FixedPointI8.raw_value(fp: FixedPointI8) -> i16 {
+    fp.raw
+}
+
+// ---------------------------------------------------------------------------
+// Matrix3x3 (ISO/IEC 14496-12 transformation matrix in `mvhd` & `tkhd`)
+// ---------------------------------------------------------------------------
+
+/// 3x3 fixed-point transformation matrix (`a, b, u, c, d, v, x, y, w`).
+@derive(Copy, Eq, Show)
+pub struct Matrix3x3 {
+    pub a: i32
+    pub b: i32
+    pub u: i32
+    pub c: i32
+    pub d: i32
+    pub v: i32
+    pub x: i32
+    pub y: i32
+    pub w: i32
+}
+
+/// ISO/IEC 14496-12 unity transformation matrix (`[0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000]`).
+@inline(always)
+pub fn Matrix3x3.identity() -> Matrix3x3 {
+    Matrix3x3 {
+        a: 0x0001_0000i32,
+        b: 0i32,
+        u: 0i32,
+        c: 0i32,
+        d: 0x0001_0000i32,
+        v: 0i32,
+        x: 0i32,
+        y: 0i32,
+        w: 0x4000_0000i32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iso639Lang (3 x 5-bit packed ASCII ISO 639-2/T language code)
+// ---------------------------------------------------------------------------
+
+/// Packed 15-bit ISO 639-2/T language code (`0 | c0[4:0] | c1[4:0] | c2[4:0]`, each `ch - 0x60`).
+@derive(Copy, Eq, Hash)
+pub struct Iso639Lang {
+    pub code: u16
+}
+
+/// Construct from raw packed 16-bit field (bit 15 is pad=0).
+@inline(always)
+pub fn Iso639Lang.from_code(code: u16) -> Iso639Lang {
+    Iso639Lang { code: code & 0x7FFFu16 }
+}
+
+/// Construct from 3 ASCII lowercase letters (e.g. `'u', 'n', 'd'`).
+@inline(always)
+pub fn Iso639Lang.from_ascii(c0: u8, c1: u8, c2: u8) -> Iso639Lang {
+    let a: u16 = (c0.to_u16() & 0x1Fu16) << 10u16
+    let b: u16 = (c1.to_u16() & 0x1Fu16) << 5u16
+    let c: u16 = c2.to_u16() & 0x1Fu16
+    Iso639Lang { code: a | b | c }
+}
+
+/// Parse a 3-letter lowercase ISO 639-2/T string (e.g. `"und"`, `"eng"`, `"por"`).
+pub fn Iso639Lang.from_str(s: str) -> Iso639Lang fails { Mp4Error } {
+    if s.len() != 3u64 {
+        fail .InvalidData { offset: 0u64, reason: .InvalidLanguage }
+    }
+    let b0: u8 = s.byte(0u64)
+    let b1: u8 = s.byte(1u64)
+    let b2: u8 = s.byte(2u64)
+    if b0 < 0x61u8 || b0 > 0x7Au8 || b1 < 0x61u8 || b1 > 0x7Au8 || b2 < 0x61u8 || b2 > 0x7Au8 {
+        fail .InvalidData { offset: 0u64, reason: .InvalidLanguage }
+    }
+    Iso639Lang.from_ascii(b0, b1, b2)
+}
+
+/// Default undetermined language (`"und"`, packed code `0x55C4`).
+@inline(always)
+pub fn Iso639Lang.und() -> Iso639Lang {
+    Iso639Lang { code: 0x55C4u16 }
+}
+
+/// Unpack the 3 ASCII bytes (`((bits) & 0x1F) + 0x60`).
+@inline(always)
+pub fn Iso639Lang.to_bytes(lang: Iso639Lang) -> [u8; 3] {
+    [
+        (((lang.code >> 10u16) & 0x1Fu16) + 0x60u16).to_u8(),
+        (((lang.code >> 5u16) & 0x1Fu16) + 0x60u16).to_u8(),
+        ((lang.code & 0x1Fu16) + 0x60u16).to_u8(),
+    ]
+}
+
+/// Decode to a 3-character ASCII string.
+pub fn Iso639Lang.to_str(lang: Iso639Lang) -> str {
+    let b: [u8; 3] = lang.to_bytes()
+    let s: str = ""
+    s.push_byte(b[0u64] & 0x7Fu8)
+    s.push_byte(b[1u64] & 0x7Fu8)
+    s.push_byte(b[2u64] & 0x7Fu8)
+    s
+}
+
+impl std.Show for Iso639Lang {
+    fn show(x: Self, mut s: str) {
+        let b: [u8; 3] = x.to_bytes()
+        s.push_byte(b[0u64] & 0x7Fu8)
+        s.push_byte(b[1u64] & 0x7Fu8)
+        s.push_byte(b[2u64] & 0x7Fu8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TrackType, MediaType, Codec Enums, Colors, Timestamp Helper
+// ---------------------------------------------------------------------------
+
+/// High-level track type derived from `hdlr.handler_type`.
+@derive(Copy, Eq, Show)
+pub enum TrackType {
+    Video
+    Audio
+    Subtitle
+    Unknown { pub handler: FourCC }
+}
+
+@inline(always)
+pub fn TrackType.from_handler(handler: FourCC) -> TrackType {
+    if handler == HANDLER_VIDE {
+        .Video
+    } else if handler == HANDLER_SOUN {
+        .Audio
+    } else if handler == HANDLER_SBTL || handler == HANDLER_SUBT {
+        .Subtitle
+    } else {
+        .Unknown { handler }
+    }
+}
+
+@inline(always)
+pub fn TrackType.to_handler(t: TrackType) -> FourCC {
+    match t {
+        .Video => HANDLER_VIDE,
+        .Audio => HANDLER_SOUN,
+        .Subtitle => HANDLER_SBTL,
+        .Unknown { handler } => handler,
+    }
+}
+
+/// High-level codec family derived from `stsd` sample entry.
+@derive(Copy, Eq, Show)
+pub enum MediaType {
+    H264
+    H265
+    Vp9
+    Av1
+    Aac
+    Opus
+    Ttxt
+    Unknown { pub codec: FourCC }
+}
+
+/// Stable numeric tag for `MediaType` (useful for hashing/indexing).
+@inline(always)
+pub fn MediaType.to_u8(m: MediaType) -> u8 {
+    match m {
+        .H264 => 1u8,
+        .H265 => 2u8,
+        .Vp9 => 3u8,
+        .Av1 => 4u8,
+        .Aac => 5u8,
+        .Opus => 6u8,
+        .Ttxt => 7u8,
+        .Unknown { .. } => 0u8,
+    }
+}
+
+/// H.264 / AVC profile classification from `avcC`.
+@derive(Copy, Eq, Show)
+pub enum AvcProfile {
+    ConstrainedBaseline
+    Baseline
+    Main
+    Extended
+    High
+    Unknown { pub profile: u8 }
+}
+
+pub fn AvcProfile.from_indication(profile: u8, compat: u8) -> AvcProfile {
+    let constraint_set1: bool = (compat & 0x40u8) != 0u8
+    match profile {
+        66u8 if constraint_set1 => .ConstrainedBaseline,
+        66u8 => .Baseline,
+        77u8 => .Main,
+        88u8 => .Extended,
+        100u8 => .High,
+        _ => .Unknown { profile },
+    }
+}
+
+/// MPEG-4 Audio Object Type (`AudioSpecificConfig`).
+@derive(Copy, Eq, Show)
+pub enum AudioObjectType {
+    AacMain
+    AacLowComplexity
+    AacScalableSampleRate
+    AacLongTermPrediction
+    SpectralBandReplication
+    AacScalable
+    TwinVq
+    Celp
+    Hvxc
+    ErAacLc
+    ErAacLd
+    Als
+    ErAacEld
+    Usac
+    Other { pub code: u8 }
+}
+
+pub fn AudioObjectType.from_u8(v: u8) -> AudioObjectType {
+    match v {
+        1u8 => .AacMain,
+        2u8 => .AacLowComplexity,
+        3u8 => .AacScalableSampleRate,
+        4u8 => .AacLongTermPrediction,
+        5u8 => .SpectralBandReplication,
+        6u8 => .AacScalable,
+        7u8 => .TwinVq,
+        8u8 => .Celp,
+        9u8 => .Hvxc,
+        17u8 => .ErAacLc,
+        23u8 => .ErAacLd,
+        36u8 => .Als,
+        39u8 => .ErAacEld,
+        42u8 => .Usac,
+        _ => .Other { code: v },
+    }
+}
+
+pub fn AudioObjectType.to_u8(t: AudioObjectType) -> u8 {
+    match t {
+        .AacMain => 1u8,
+        .AacLowComplexity => 2u8,
+        .AacScalableSampleRate => 3u8,
+        .AacLongTermPrediction => 4u8,
+        .SpectralBandReplication => 5u8,
+        .AacScalable => 6u8,
+        .TwinVq => 7u8,
+        .Celp => 8u8,
+        .Hvxc => 9u8,
+        .ErAacLc => 17u8,
+        .ErAacLd => 23u8,
+        .Als => 36u8,
+        .ErAacEld => 39u8,
+        .Usac => 42u8,
+        .Other { code } => code,
+    }
+}
+
+/// MPEG-4 sampling frequency index (`0x0..=0xC`, or `0xF` for explicit 24-bit rate).
+pub fn sample_freq_hz(freq_index: u8) -> u32 {
+    match freq_index {
+        0x0u8 => 96_000u32,
+        0x1u8 => 88_200u32,
+        0x2u8 => 64_000u32,
+        0x3u8 => 48_000u32,
+        0x4u8 => 44_100u32,
+        0x5u8 => 32_000u32,
+        0x6u8 => 24_000u32,
+        0x7u8 => 22_050u32,
+        0x8u8 => 16_000u32,
+        0x9u8 => 12_000u32,
+        0xAu8 => 11_025u32,
+        0xBu8 => 8_000u32,
+        0xCu8 => 7_350u32,
+        _ => 0u32,
+    }
+}
+
+/// iTunes metadata `data` atom type indicator.
+@derive(Copy, Eq, Show)
+pub enum DataType {
+    Binary
+    Text
+    Image
+    TempoCpil
+    Unknown { pub raw: u32 }
+}
+
+@inline(always)
+pub fn DataType.from_u32(v: u32) -> DataType {
+    match v {
+        0x0000_0000u32 => .Binary,
+        0x0000_0001u32 => .Text,
+        0x0000_000Du32 => .Image,
+        0x0000_0015u32 => .TempoCpil,
+        _ => .Unknown { raw: v },
+    }
+}
+
+@inline(always)
+pub fn DataType.to_u32(dt: DataType) -> u32 {
+    match dt {
+        .Binary => 0x0000_0000u32,
+        .Text => 0x0000_0001u32,
+        .Image => 0x0000_000Du32,
+        .TempoCpil => 0x0000_0015u32,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// 16-bit-per-channel RGB color used in `vmhd.op_color`.
+@derive(Copy, Eq, Show)
+pub struct RgbColor {
+    pub red: u16
+    pub green: u16
+    pub blue: u16
+}
+
+/// 8-bit-per-channel RGBA color used in `tx3g.bg_color_rgba`.
+@derive(Copy, Eq, Show)
+pub struct RgbaColor {
+    pub red: u8
+    pub green: u8
+    pub blue: u8
+    pub alpha: u8
+}
+
+/// Convert an ISO BMFF timestamp (seconds since 1904-01-01) to Unix epoch (1970-01-01).
+@inline(always)
+pub fn creation_time_unix(mp4_time: u64) -> u64 {
+    if mp4_time >= 2_082_844_800u64 {
+        mp4_time - 2_082_844_800u64
+    } else {
+        mp4_time
+    }
+}

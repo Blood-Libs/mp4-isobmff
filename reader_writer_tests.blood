@@ -1,0 +1,415 @@
+/// End-to-end tests for `Mp4Writer`, `write_mp4`, `write_moof`, `Mp4Reader.parse`,
+/// random-access `read_sample`, and zero-allocation `SampleIter` streaming over `mdat`.
+namespace mp4_isobmff
+
+priv fn rw_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn build_sample_mp4(force_co64: bool) -> Vec<u8> fails { Mp4Error } {
+    let w: Mp4Writer = Mp4Writer.new(Mp4Config.default())
+    w.set_force_co64(force_co64)
+    w.set_metadata(move IlstBox {
+        items: [
+            IlstItem { tag: TAG_NAM, data: DataBox.text("Blood MP4 Demo") },
+            IlstItem { tag: TAG_ART, data: DataBox.text("Blood-Libs") },
+            IlstItem { tag: TAG_ALB, data: DataBox.text("ISOBMFF") },
+            IlstItem { tag: TAG_DAY, data: DataBox.text("2026") },
+            IlstItem { tag: TAG_TRKN, data: DataBox.binary([0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 0u8]) },
+        ],
+    })
+
+    let sps: Vec<u8> = [0x67u8, 0x64u8, 0x00u8, 0x1Fu8, 0xACu8, 0xD9u8]
+    let pps: Vec<u8> = [0x68u8, 0xEBu8, 0xE3u8, 0xCBu8]
+    let vid_id: u32 = w.add_track(TrackConfig {
+        track_type: .Video,
+        timescale: 90_000u32,
+        language: Iso639Lang.from_str("eng")?,
+        media: .Avc { width: 1280u16, height: 720u16, sps, pps },
+    })
+    let aud_id: u32 = w.add_track(TrackConfig {
+        track_type: .Audio,
+        timescale: 48_000u32,
+        language: Iso639Lang.und(),
+        media: .Aac { bitrate: 128_000u32, profile: 2u8, freq_index: 3u8, chan_conf: 2u8 },
+    })
+
+    // 6 video samples with variable sizes, B-frame CTS offsets, keyframes at 1 & 4
+    w.write_sample(vid_id, SampleInput { duration: 3000u32, rendering_offset: 3000i32, is_sync: true, bytes: [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8] })?
+    w.write_sample(vid_id, SampleInput { duration: 3000u32, rendering_offset: 6000i32, is_sync: false, bytes: [0x11u8, 0x12u8, 0x13u8] })?
+    w.write_sample(vid_id, SampleInput { duration: 3000u32, rendering_offset: -3000i32, is_sync: false, bytes: [0x21u8, 0x22u8, 0x23u8, 0x24u8] })?
+    w.write_sample(vid_id, SampleInput { duration: 3000u32, rendering_offset: 0i32, is_sync: true, bytes: [0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8] })?
+    w.write_sample(vid_id, SampleInput { duration: 3000u32, rendering_offset: 3000i32, is_sync: false, bytes: [0x41u8, 0x42u8] })?
+    w.write_sample(vid_id, SampleInput { duration: 1500u32, rendering_offset: 0i32, is_sync: false, bytes: [0x51u8, 0x52u8, 0x53u8] })?
+
+    // 4 uniform audio samples (all sync -> no stss box)
+    w.write_sample(aud_id, SampleInput { duration: 1024u32, rendering_offset: 0i32, is_sync: true, bytes: [0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8] })?
+    w.write_sample(aud_id, SampleInput { duration: 1024u32, rendering_offset: 0i32, is_sync: true, bytes: [0xB0u8, 0xB1u8, 0xB2u8, 0xB3u8] })?
+    w.write_sample(aud_id, SampleInput { duration: 1024u32, rendering_offset: 0i32, is_sync: true, bytes: [0xC0u8, 0xC1u8, 0xC2u8, 0xC3u8] })?
+    w.write_sample(aud_id, SampleInput { duration: 1024u32, rendering_offset: 0i32, is_sync: true, bytes: [0xD0u8, 0xD1u8, 0xD2u8, 0xD3u8] })?
+
+    w.finish()?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_iterate_samples(r: Mp4Reader, track_idx: u64) -> u64 fails { Mp4Error } {
+    let it: SampleIter = r.samples_at(track_idx)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(s) = it.next(r)? else { break }
+        acc += s.start_time + s.duration.to_u64() + s.bytes.len()
+        if s.is_sync { acc += 1u64 }
+        if s.bytes.len() > 0u64 { acc += s.bytes[0u64].to_u64() }
+    }
+    acc
+}
+
+test "mp4_writer_reader_roundtrip_and_zero_alloc_sample_iter" {
+    let raw: Vec<u8> = build_sample_mp4(false)?
+    let r: Mp4Reader = Mp4Reader.parse(raw.view_of())?
+
+    assert r.ftyp.major_brand == BRAND_ISOM
+    assert r.ftyp.compatible_brands.len() == 4u64
+    assert r.tracks.len() == 2u64
+    assert r.mdat_spans.len() == 1u64
+    assert !r.is_fragmented()
+
+    assert r.track_type(0u64) == .Video
+    assert r.track_media_type(0u64) == .H264
+    assert r.track_width(0u64) == 1280u16
+    assert r.track_height(0u64) == 720u16
+    assert r.sample_count(1u32)? == 6u32
+
+    assert r.track_type(1u64) == .Audio
+    assert r.track_media_type(1u64) == .Aac
+    assert r.sample_count(2u32)? == 4u32
+
+    if r.ilst() is .Some(il) {
+        assert il.title() == .Some("Blood MP4 Demo")
+        assert il.artist() == .Some("Blood-Libs")
+        assert il.track_number() == .Some((1u16, 2u16))
+    } else {
+        assert false
+    }
+
+    // Verify random-access `read_sample` on video track
+    let .Some(v1) = r.read_sample(1u32, 1u32)? else { assert false }
+    assert v1.start_time == 0u64 && v1.duration == 3000u32 && v1.rendering_offset == 3000i32 && v1.is_sync
+    assert rw_bytes_eq(v1.bytes, [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8])
+
+    let .Some(v3) = r.read_sample(1u32, 3u32)? else { assert false }
+    assert v3.start_time == 6000u64 && v3.duration == 3000u32 && v3.rendering_offset == -3000i32 && !v3.is_sync
+    assert rw_bytes_eq(v3.bytes, [0x21u8, 0x22u8, 0x23u8, 0x24u8])
+
+    let .Some(v4) = r.read_sample(1u32, 4u32)? else { assert false }
+    assert v4.start_time == 9000u64 && v4.is_sync
+    assert rw_bytes_eq(v4.bytes, [0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8])
+
+    let .Some(v6) = r.read_sample(1u32, 6u32)? else { assert false }
+    assert v6.start_time == 15000u64 && v6.duration == 1500u32 && !v6.is_sync
+    assert rw_bytes_eq(v6.bytes, [0x51u8, 0x52u8, 0x53u8])
+    assert r.read_sample(1u32, 7u32)?.is_none()
+
+    // Verify `SampleIter` matches `read_sample` bit-for-bit for every sample of every track
+    let ti: u64 = 0u64
+    while ti < r.tracks.len() {
+        let tid: u32 = r.tracks[ti].track_id
+        let it: SampleIter = r.samples_at(ti)
+        let sid: u32 = 1u32
+        let count: u32 = r.tracks[ti].sample_count()
+        while sid <= count {
+            let .Some(s_iter) = it.next(r)? else { assert false }
+            let .Some(s_rand) = r.read_sample(tid, sid)? else { assert false }
+            assert s_iter.meta() == s_rand.meta()
+            assert rw_bytes_eq(s_iter.bytes, s_rand.bytes)
+            sid += 1u32
+        }
+        assert it.next(r)?.is_none()
+        ti += 1u64
+    }
+
+    // Prove 0 heap allocations during SampleIter walk over both tracks!
+    let sum_v: u64 = zero_alloc_iterate_samples(r, 0u64)?
+    let sum_a: u64 = zero_alloc_iterate_samples(r, 1u64)?
+    assert sum_v > 0u64 && sum_a > 0u64
+}
+
+test "mp4_writer_co64_roundtrip" {
+    let raw: Vec<u8> = build_sample_mp4(true)?
+    let r: Mp4Reader = Mp4Reader.parse(raw.view_of())?
+    assert r.moov.traks[0u64].mdia.minf.stbl.co64.is_some()
+    assert r.moov.traks[0u64].mdia.minf.stbl.stco.is_none()
+    let .Some(a4) = r.read_sample(2u32, 4u32)? else { assert false }
+    assert a4.start_time == 3072u64 && a4.duration == 1024u32 && a4.is_sync
+    assert rw_bytes_eq(a4.bytes, [0xD0u8, 0xD1u8, 0xD2u8, 0xD3u8])
+}
+
+test "fragmented_fmp4_cmaf_and_hybrid_stbl_moof_lookup" {
+    // Build a base MP4 with 1 video track (2 stbl samples) + 1 audio track (2 stbl samples),
+    // then append a CMAF `moof` + `mdat` fragment targeting track 1 (3 fragmented samples).
+    let base: Vec<u8> = build_sample_mp4(false)?
+    let parsed_base: Mp4Reader = Mp4Reader.parse(base.view_of())?
+
+    // Prepare fragment payload (3 samples: 5B, 4B, 6B = 15B)
+    let frag_mdat: [u8; 15] = [
+        0xF1u8, 0xF2u8, 0xF3u8, 0xF4u8, 0xF5u8,
+        0xE1u8, 0xE2u8, 0xE3u8, 0xE4u8,
+        0xD1u8, 0xD2u8, 0xD3u8, 0xD4u8, 0xD5u8, 0xD6u8,
+    ]
+
+    // Construct moof first with data_offset = 0 to measure exact moof byte size, then patch data_offset = moof_size + 8.
+    let trun: TrunBox = TrunBox {
+        version: 1u8,
+        flags: TRUN_FLAG_DATA_OFFSET
+            | TRUN_FLAG_SAMPLE_DURATION
+            | TRUN_FLAG_SAMPLE_SIZE
+            | TRUN_FLAG_SAMPLE_FLAGS
+            | TRUN_FLAG_SAMPLE_CTS,
+        sample_count: 3u32,
+        data_offset: .Some(0i32),
+        first_sample_flags: .None,
+        sample_durations: [3000u32, 3000u32, 3000u32],
+        sample_sizes: [5u32, 4u32, 6u32],
+        sample_flags: [0x0200_0000u32, 0x0101_0000u32, 0x0200_0000u32],
+        sample_cts: [0i32, 3000i32, -1500i32],
+    }
+    let moof: MoofBox = MoofBox {
+        offset: 0u64,
+        mfhd: MfhdBox.default(1u32),
+        trafs: [
+            TrafBox {
+                tfhd: TfhdBox.default(1u32),
+                tfdt: .Some(TfdtBox { version: 1u8, flags: 0u32, base_media_decode_time: 18_000u64 }),
+                truns: [trun],
+            },
+        ],
+    }
+    let dry: Vec<u8> = write_moof(moof, [])?
+    let moof_len: i32 = dry.len().to_i32()
+    moof.trafs[0u64].truns[0u64].data_offset = .Some(moof_len + 8i32)
+
+    let frag_bytes: Vec<u8> = write_moof(moof, frag_mdat)?
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + frag_bytes.len())
+    combined.push_bytes(base.view_of())
+    combined.push_bytes(frag_bytes.view_of())
+
+    let r: Mp4Reader = Mp4Reader.parse(combined.view_of())?
+    assert r.is_fragmented()
+    assert r.moofs.len() == 1u64
+    assert r.mdat_spans.len() == 2u64
+    assert r.tracks[0u64].is_fragmented()
+    assert !r.tracks[1u64].is_fragmented()
+    assert r.sample_count(1u32)? == 3u32
+    assert r.tracks[0u64].stbl_sample_count == 6u32
+    assert r.sample_count(2u32)? == 4u32
+
+    // Active `read_sample` on track 1 reads fragment samples from the 2nd mdat!
+    let .Some(fs1) = r.read_sample(1u32, 1u32)? else { assert false }
+    assert fs1.start_time == 18_000u64 && fs1.duration == 3000u32 && fs1.rendering_offset == 0i32 && fs1.is_sync
+    assert rw_bytes_eq(fs1.bytes, [0xF1u8, 0xF2u8, 0xF3u8, 0xF4u8, 0xF5u8])
+
+    let .Some(fs2) = r.read_sample(1u32, 2u32)? else { assert false }
+    assert fs2.start_time == 21_000u64 && fs2.rendering_offset == 3000i32 && !fs2.is_sync
+    assert rw_bytes_eq(fs2.bytes, [0xE1u8, 0xE2u8, 0xE3u8, 0xE4u8])
+
+    let .Some(fs3) = r.read_sample(1u32, 3u32)? else { assert false }
+    assert fs3.start_time == 24_000u64 && fs3.rendering_offset == -1500i32 && fs3.is_sync
+    assert rw_bytes_eq(fs3.bytes, [0xD1u8, 0xD2u8, 0xD3u8, 0xD4u8, 0xD5u8, 0xD6u8])
+
+    // Explicit `read_stbl_sample` still reaches the original 6 stbl samples on track 1!
+    let .Some(st1) = r.read_stbl_sample(1u32, 1u32)? else { assert false }
+    assert st1.start_time == 0u64 && rw_bytes_eq(st1.bytes, [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8])
+
+    // Verify `SampleIter` matches `read_sample` on fragmented track 1 with 0 heap allocs!
+    let it: SampleIter = r.samples(1u32)?
+    let k: u32 = 1u32
+    while k <= 3u32 {
+        let .Some(si) = it.next(r)? else { assert false }
+        let .Some(sr) = r.read_fragment_sample(1u32, k)? else { assert false }
+        assert si.meta() == sr.meta()
+        assert rw_bytes_eq(si.bytes, sr.bytes)
+        k += 1u32
+    }
+    assert it.next(r)?.is_none()
+    assert zero_alloc_iterate_samples(r, 0u64)? > 0u64
+    let _ = parsed_base
+}
+
+test "multi_run_stsc_chunk_mapping_and_write_mp4_roundtrip" {
+    // 19 samples across 6 chunks:
+    // chunks 1..=3 -> 4 samples/chunk (12 samples: 1..=12)
+    // chunks 4..=5 -> 2 samples/chunk (4 samples: 13..=16)
+    // chunk  6     -> 3 samples/chunk (3 samples: 17..=19)
+    let mdat_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sample_sizes: Vec<u32> = []
+    let i: u32 = 0u32
+    while i < 19u32 {
+        let sz: u32 = 4u32 + (i % 5u32)
+        sample_sizes.push(sz)
+        let b: u32 = 0u32
+        while b < sz {
+            mdat_payload.push_byte(((i * 13u32 + b) & 0xFFu32).to_u8())
+            b += 1u32
+        }
+        i += 1u32
+    }
+
+    // Build placeholder moov to know exact offset of `mdat` payload.
+    let chunk_rel: Vec<u32> = []
+    let cursor: u32 = 0u32
+    let chunk_counts: [u32; 6] = [4u32, 4u32, 4u32, 2u32, 2u32, 3u32]
+    let si: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        chunk_rel.push(cursor)
+        let k: u32 = 0u32
+        while k < chunk_counts[ci] {
+            cursor += sample_sizes[si]
+            si += 1u64
+            k += 1u32
+        }
+        ci += 1u64
+    }
+
+    let ftyp: FtypBox = FtypBox.default()
+    let stsd: StsdBox = StsdBox.default()
+    stsd.avc1 = .Some(Avc1Box {
+        data_reference_index: 1u16,
+        width: 640u16,
+        height: 480u16,
+        horizresolution: FixedPointU16.new(0x48u16),
+        vertresolution: FixedPointU16.new(0x48u16),
+        frame_count: 1u16,
+        depth: 24u16,
+        avcc: AvcCBox.from_sps_pps([0x67u8, 0x4Du8, 0x40u8, 0x1Eu8], [0x68u8, 0xEEu8]),
+    })
+    let stbl: StblBox = StblBox {
+        stsd,
+        stts: SttsBox {
+            version: 0u8,
+            flags: 0u32,
+            entries: [
+                SttsEntry { sample_count: 10u32, sample_delta: 3000u32 },
+                SttsEntry { sample_count: 9u32, sample_delta: 1500u32 },
+            ],
+        },
+        ctts: .Some(CttsBox {
+            version: 0u8,
+            flags: 0u32,
+            entries: [
+                CttsEntry { sample_count: 12u32, sample_offset: 1000i32 },
+                CttsEntry { sample_count: 7u32, sample_offset: 2000i32 },
+            ],
+        }),
+        stss: .Some(StssBox { version: 0u8, flags: 0u32, entries: [1u32, 10u32, 17u32] }),
+        stsc: StscBox {
+            version: 0u8,
+            flags: 0u32,
+            entries: [
+                StscEntry { first_chunk: 1u32, samples_per_chunk: 4u32, sample_description_index: 1u32, first_sample: 1u32 },
+                StscEntry { first_chunk: 4u32, samples_per_chunk: 2u32, sample_description_index: 1u32, first_sample: 13u32 },
+                StscEntry { first_chunk: 6u32, samples_per_chunk: 3u32, sample_description_index: 1u32, first_sample: 17u32 },
+            ],
+        },
+        stsz: StszBox { version: 0u8, flags: 0u32, sample_size: 0u32, sample_count: 19u32, sample_sizes: sample_sizes.clone() },
+        stco: .Some(StcoBox { version: 0u8, flags: 0u32, entries: chunk_rel.clone() }),
+        co64: .None,
+    }
+    let trak: TrakBox = TrakBox {
+        tkhd: TkhdBox.default(1u32),
+        edts: .None,
+        meta: .None,
+        mdia: MdiaBox {
+            mdhd: MdhdBox.default(),
+            hdlr: HdlrBox.default(HANDLER_VIDE),
+            minf: MinfBox { vmhd: .Some(VmhdBox.default()), smhd: .None, dinf: .Some(DinfBox.default()), stbl },
+        },
+    }
+    let moov: MoovBox = MoovBox { mvhd: MvhdBox.default(), mvex: .None, traks: [trak], meta: .None, udta: .None }
+
+    // First pass measures exact `ftyp + moov + 8` header offset so `stco` points right into `mdat`!
+    let header_only: Vec<u8> = write_mp4(ftyp, moov, [], [])?
+    let mdat_base: u32 = (header_only.len() + HEADER_SIZE).to_u32()
+    let abs_chunks: Vec<u32> = []
+    let cj: u64 = 0u64
+    while cj < chunk_rel.len() {
+        abs_chunks.push(mdat_base + chunk_rel[cj])
+        cj += 1u64
+    }
+    moov.traks[0u64].mdia.minf.stbl.stco = .Some(StcoBox { version: 0u8, flags: 0u32, entries: abs_chunks })
+
+    let file_bytes: Vec<u8> = write_mp4(ftyp, moov, [], mdat_payload.view_of())?
+    let r: Mp4Reader = Mp4Reader.parse(file_bytes.view_of())?
+    assert r.sample_count(1u32)? == 19u32
+
+    let it: SampleIter = r.samples(1u32)?
+    let sid: u32 = 1u32
+    while sid <= 19u32 {
+        let .Some(sr) = r.read_sample(1u32, sid)? else { assert false }
+        let .Some(si2) = it.next(r)? else { assert false }
+        assert sr.meta() == si2.meta()
+        assert rw_bytes_eq(sr.bytes, si2.bytes)
+        let idx0: u32 = sid - 1u32
+        assert sr.bytes.len() == (4u32 + (idx0 % 5u32)).to_u64()
+        assert sr.bytes[0u64] == ((idx0 * 13u32) & 0xFFu32).to_u8()
+        let want_sync: bool = sid == 1u32 || sid == 10u32 || sid == 17u32
+        assert sr.is_sync == want_sync
+        let want_cts: i32 = if sid <= 12u32 { 1000i32 } else { 2000i32 }
+        assert sr.rendering_offset == want_cts
+        sid += 1u32
+    }
+    assert it.next(r)?.is_none()
+}
+
+test "hevc_opus_tx3g_tracks_and_error_paths" {
+    let w: Mp4Writer = Mp4Writer.new(Mp4Config.default())
+    let t1: u32 = w.add_track(TrackConfig {
+        track_type: .Video,
+        timescale: 90_000u32,
+        language: Iso639Lang.und(),
+        media: .Hevc { width: 3840u16, height: 2160u16, hvcc: HvcCBox.default() },
+    })
+    let t2: u32 = w.add_track(TrackConfig {
+        track_type: .Audio,
+        timescale: 48_000u32,
+        language: Iso639Lang.from_str("eng")?,
+        media: .Opus { channels: 2u8, sample_rate: 48_000u32, pre_skip: 312u16 },
+    })
+    let t3: u32 = w.add_track(TrackConfig {
+        track_type: .Subtitle,
+        timescale: 1000u32,
+        language: Iso639Lang.from_str("por")?,
+        media: .Ttxt,
+    })
+    w.write_sample(t1, SampleInput { duration: 3000u32, rendering_offset: 0i32, is_sync: true, bytes: [1u8, 2u8] })?
+    w.write_sample(t2, SampleInput { duration: 960u32, rendering_offset: 0i32, is_sync: true, bytes: [3u8, 4u8, 5u8] })?
+    w.write_sample(t3, SampleInput { duration: 2000u32, rendering_offset: 0i32, is_sync: true, bytes: [0u8, 2u8, 0x48u8, 0x69u8] })?
+
+    let raw: Vec<u8> = w.finish()?
+    let r: Mp4Reader = Mp4Reader.parse(raw.view_of())?
+    assert r.tracks.len() == 3u64
+    assert r.track_media_type(0u64) == .H265
+    assert r.track_media_type(1u64) == .Opus
+    assert r.track_media_type(2u64) == .Ttxt
+    assert r.track_type(2u64) == .Subtitle
+
+    // Unknown track_id fails cleanly with TrackNotFound
+    let miss_track: bool = (r.sample_count(99u32)? == 0u32) catch {
+        Mp4Error.TrackNotFound { track_id: 99u32 } => true,
+        _ => ?,
+    }
+    assert miss_track
+
+    // Missing `ftyp` fails with BoxNotFound(ftyp)
+    let no_ftyp: bool = (Mp4Reader.parse([])?.file_size == 0u64) catch {
+        Mp4Error.BoxNotFound { box_type } => box_type == BOX_FTYP,
+        _ => ?,
+    }
+    assert no_ftyp
+}
