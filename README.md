@@ -1,5 +1,9 @@
 # `mp4_isobmff` (`Blood-Libs/mp4-isobmff`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mp4-isobmff@v0.1.0 --name mp4_isobmff` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) binary parser, zero-copy sample table indexer, and muxer/writer for **ISO Base Media File Format** containers (**ISO/IEC 14496-12**, **ISO/IEC 14496-14**, **ISO/IEC 14496-15**, **ISO/IEC 23000-19 CMAF / fMP4**: `.mp4`, `.m4a`, `.m4v`, `.mov`).
 
 - **Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies** (`std` only)
@@ -111,6 +115,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `alfg/mp4-rust`@35560e94 using identical fixtures, identical FNV-1a 64-bit output checksums (`12878282878826260532`), ABBA interleaving, and `5×` liveness gates. Full harness and all 134 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 126-mp4-isobmff Benchmark Workload (ISOBMFF / MP4 & fMP4 Container Parse + Sample Table Resolution)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.048 ms/call | 0.144 ms/call | **Blood 2.98× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1912 KiB | 2428 KiB | -21% |
+| **Native ELF binary** (stripped release) | 224.7 KiB | 407.3 KiB | -45% |
+| **Release build time** (cold) | 2.7s | 8.7s | 3.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.075 ms/call | 0.208 ms/call | **Blood 2.75× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 116.2 KiB / **36.2 KiB** | 150.6 KiB / 54.2 KiB | -33% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 80.1 KiB / **28.8 KiB** | 121.1 KiB / 49.8 KiB | -42% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0` (1.60s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.98× faster natively** (`0.048 ms` vs `0.144 ms`) and **Blood is 2.75× faster in WASM32** (-42% `Oz` gz), with `0 unsafe`, `caps: []`, -45% native ELF, and -21% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
