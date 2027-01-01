@@ -1,0 +1,29 @@
+# mp4-isobmff (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) ISO BMFF (.mp4/.m4a/.mov/fMP4/CMAF) box parser, zero-alloc BoxIter/SampleIter, stbl/avcC/hvcC/esds/ilst/moof/trun reader & Mp4Writer
+
+- Version: v0.1.0
+- Package name: mp4_isobmff
+- Install: `blood pkg add github:Blood-Libs/mp4-isobmff@v0.1.0 --name mp4_isobmff`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/mp4-isobmff
+- Docs: https://blood-libs.github.io/mp4-isobmff/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.048 ms vs Rust 0.144 ms (2.98x Rust/Blood)
+- WASM32: Blood 0.075 ms vs Rust 0.208 ms
+- Native ELF: Blood 224.7 KiB vs Rust 407.3 KiB (-45%)
+- Peak RSS: Blood 1912 KiB vs Rust 2428 KiB (-21%)
+
+## Modules (8 source files, 7978 LOC, 11 pub fn)
+- `box_header.blood` (554 LOC, 7 pub fn, 9 pub types)
+- `boxes_fragment.blood` (392 LOC, 0 pub fn, 20 pub types)
+- `boxes_movie.blood` (1283 LOC, 0 pub fn, 28 pub types)
+- `boxes_stbl.blood` (1833 LOC, 0 pub fn, 30 pub types)
+- `error.blood` (61 LOC, 0 pub fn, 2 pub types)
+- `sample.blood` (1031 LOC, 0 pub fn, 7 pub types)
+- `types.blood` (610 LOC, 2 pub fn, 94 pub types)
+- `writer.blood` (547 LOC, 2 pub fn, 5 pub types)
